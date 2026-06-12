@@ -751,7 +751,7 @@ Modes:
 
 Options:
   --config FILE         YAML 配置
-  --broker HOST         MQTT broker 地址 (default: mosquitto-svc)
+  --broker HOST         MQTT broker 地址 (default: localhost)
   --port PORT           MQTT 端口 (default: 1883)
   --topic TOPIC         测试主题 (default: test/latency)
   --qos {0,1,2}         QoS (default: 1)
