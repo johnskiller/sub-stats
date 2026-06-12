@@ -1,9 +1,9 @@
 """
-Subscriber — MVP version.
-
-Connects to Mosquitto, receives messages, parses the 28-byte PAYLOAD_SPEC
-header, calculates end-to-end latency, and prints results to stdout.
+MQTT subscriber — receives messages, parses 28-byte PAYLOAD_SPEC header,
+computes latency, and delegates to metrics + reporter.
 """
+
+from __future__ import annotations
 
 import argparse
 import struct
@@ -12,33 +12,37 @@ import time
 
 import paho.mqtt.client as mqtt
 
+from consumer_metrics.config import Config
+from consumer_metrics.metrics import compute
+from consumer_metrics.reporter import output
+
 HEADER_FMT = "!qqqI"  # int64, uint64, int64, uint32
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
 
 class Subscriber:
-    def __init__(self, host: str = "localhost", port: int = 1883,
-                 topic: str = "test/latency", qos: int = 1, count: int = 10):
-        self._host = host
-        self._port = port
-        self._topic = topic
-        self._qos = qos
-        self._expected = count
+    def __init__(self, config: Config):
+        mqtt_cfg = config.mqtt
+        self._host = mqtt_cfg.host
+        self._port = mqtt_cfg.port
+        self._topic = mqtt_cfg.topic
+        self._qos = mqtt_cfg.qos
+        self._expected = config.test.message_count
+        self._timeout = config.test.test_timeout
+
         self._received: list[dict] = []
-        self._connected = False
         self._done = False
 
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
             client_id="",
-            clean_session=True,
+            clean_session=mqtt_cfg.clean_session,
         )
         self._client.on_connect = self._on_connect
         self._client.on_message = self._on_message
 
     def _on_connect(self, _client, _userdata, _flags, rc, _properties=None):
         if rc == 0:
-            self._connected = True
             print(f"[sub] Connected to {self._host}:{self._port}", file=sys.stderr)
             self._client.subscribe(self._topic, self._qos)
         else:
@@ -48,8 +52,8 @@ class Subscriber:
     def _on_message(self, _client, _userdata, msg):
         now_ns = time.monotonic_ns()
         now_realtime_ns = time.time_ns()
-
         data = msg.payload
+
         if len(data) < HEADER_SIZE:
             print(f"[sub] Short payload: {len(data)} < {HEADER_SIZE}", file=sys.stderr)
             return
@@ -67,21 +71,23 @@ class Subscriber:
             "payload_id": payload_id,
         })
 
-        print(".", end="", file=sys.stderr, flush=True)
+        # Progress indicator
+        n = len(self._received)
+        if n % 10 == 0 or n == self._expected:
+            print(".", end="", file=sys.stderr, flush=True)
 
-        if len(self._received) >= self._expected:
+        if n >= self._expected:
             self._done = True
             self._client.disconnect()
 
-    def run(self, timeout: float = 30.0) -> list[dict]:
+    def run(self) -> list[dict]:
         print(f"[sub] Subscribing to {self._topic} (QoS {self._qos}), "
-              f"expecting {self._expected} messages ...",
-              file=sys.stderr)
+              f"expecting {self._expected} messages ...", file=sys.stderr)
 
         self._client.connect(self._host, self._port, keepalive=60)
         self._client.loop_start()
 
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + self._timeout
         while not self._done and time.monotonic() < deadline:
             time.sleep(0.01)
 
@@ -89,44 +95,59 @@ class Subscriber:
         return self._received
 
 
-def print_report(records: list[dict]):
+def run_subscriber(config: Config) -> None:
+    sub = Subscriber(config)
+    records = sub.run()
+
     if not records:
         print("\n[sub] No messages received.", file=sys.stderr)
-        return
+        sys.exit(1)
 
-    print(f"\n\n[sub] Received {len(records)} messages.", file=sys.stderr)
-    print(f"{'seq':>4}  {'latency_ms':>10}  {'latency_ns':>15}")
-    print("-" * 35)
-    for r in records:
-        ms = r["latency_ns"] / 1_000_000
-        print(f"{r['seq']:>4}  {ms:>10.3f}  {r['latency_ns']:>15}")
+    print(file=sys.stderr)
 
     latencies_ns = [r["latency_ns"] for r in records]
-    min_ns = min(latencies_ns)
-    max_ns = max(latencies_ns)
-    avg_ns = sum(latencies_ns) / len(latencies_ns)
-    print(file=sys.stderr)
-    print(f"  Min: {min_ns/1_000_000:.3f} ms", file=sys.stderr)
-    print(f"  Avg: {avg_ns/1_000_000:.3f} ms", file=sys.stderr)
-    print(f"  Max: {max_ns/1_000_000:.3f} ms", file=sys.stderr)
+    seqs = [r["seq"] for r in records]
+    timestamps = [r["receive_monotonic_ns"] for r in records]
+
+    stats = compute(
+        latencies_ns,
+        expected_count=config.test.message_count,
+        warmup_count=config.test.warmup_count,
+        seq_nums=seqs,
+        timestamps_ns=timestamps,
+    )
+
+    metadata = {
+        "broker": f"{config.mqtt.host}:{config.mqtt.port}",
+        "topic": config.mqtt.topic,
+        "qos": config.mqtt.qos,
+        "payload_size": config.test.message_size,
+        "sent": config.test.message_count,
+    }
+
+    output(stats, mode=config.output.mode, metadata=metadata)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="MQTT subscriber (MVP)")
-    parser.add_argument("--broker", default="localhost")
-    parser.add_argument("--port", type=int, default=1883)
-    parser.add_argument("--topic", default="test/latency")
-    parser.add_argument("--qos", type=int, default=1, choices=[0, 1, 2])
-    parser.add_argument("--count", type=int, default=10)
-    parser.add_argument("--timeout", type=float, default=30.0)
+    """CLI entry for standalone subscriber (also called by mqtt-tester)."""
+    import argparse
+    parser = argparse.ArgumentParser(description="MQTT Subscriber")
+    parser.add_argument("--broker")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--topic")
+    parser.add_argument("--qos", type=int, choices=[0, 1, 2])
+    parser.add_argument("--count", type=int)
+    parser.add_argument("--size", type=int)
+    parser.add_argument("--warmup", type=int)
+    parser.add_argument("--timeout", type=float)
+    parser.add_argument("--output", choices=["term", "csv", "json", "md"])
+    parser.add_argument("--config")
     args = parser.parse_args()
 
-    sub = Subscriber(
-        host=args.broker, port=args.port,
-        topic=args.topic, qos=args.qos, count=args.count,
-    )
-    records = sub.run(timeout=args.timeout)
-    print_report(records)
+    from consumer_metrics.config import load as load_config
+    cli = {k: v for k, v in vars(args).items() if v is not None}
+    cfg = load_config(cli.get("config"), cli)
+    run_subscriber(cfg)
 
 
 if __name__ == "__main__":
