@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.pyc
+results/
+*.egg-info/
+dist/
+build/
+
+# macOS
+.DS_Store
+*.swp
+*.swo
+
+# IDE
+.idea/
+.vscode/
+*.sublime-*
+
+# Environment
+.env
+.env.local
