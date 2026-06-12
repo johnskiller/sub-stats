@@ -6,6 +6,7 @@ computes latency, and delegates to metrics + reporter.
 from __future__ import annotations
 
 import argparse
+import os
 import struct
 import sys
 import time
@@ -125,7 +126,18 @@ def run_subscriber(config: Config) -> None:
         "sent": config.test.message_count,
     }
 
+    # Save summary report
     output(stats, mode=config.output.mode, metadata=metadata)
+
+    # Save raw data CSV (for plotter)
+    raw_path = "results/latencies.csv"
+    os.makedirs("results", exist_ok=True)
+    with open(raw_path, "w") as f:
+        f.write("seq,latency_ns,receive_monotonic_ns,receive_realtime_ns,payload_id\n")
+        for r in records:
+            f.write(f"{r['seq']},{r['latency_ns']},{r['receive_monotonic_ns']},"
+                    f"{r['receive_realtime_ns']},{r['payload_id']}\n")
+    print(f"[sub] Raw data saved to {raw_path}", file=sys.stderr)
 
 
 def main():

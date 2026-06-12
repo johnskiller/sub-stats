@@ -5,10 +5,13 @@ description = "MQTT end-to-end latency measurement and analysis tool"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "matplotlib>=3.11.0",
     "numpy>=2.4.6",
     "paho-mqtt>=2.1.0",
+    "pandas>=3.0.3",
     "pyyaml>=6.0.3",
     "scipy>=1.15",
+    "seaborn>=0.13.2",
 ]
 
 [project.scripts]
