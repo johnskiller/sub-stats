@@ -95,7 +95,8 @@ def plot_timeseries(df: pd.DataFrame, out_dir: str, fmt: str = "png",
     ax.set_xlabel("Time (s)")
     _label_ms(ax)
     ax.set_title("Latency Time Series")
-    ax.legend()
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend()
     fig.tight_layout()
     return _save(fig, f"{out_dir}/timeseries.{fmt}", fmt)
 
@@ -114,7 +115,8 @@ def plot_distribution(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
         sns.histplot(df["latency_ms"], kde=True, ax=ax, bins=40)
     _label_ms(ax)
     ax.set_title("Latency Distribution")
-    ax.legend()
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend()
     fig.tight_layout()
     return _save(fig, f"{out_dir}/distribution.{fmt}", fmt)
 
@@ -155,10 +157,10 @@ def plot_boxplot(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
     if "window" not in df.columns:
         return ""
     fig, ax = plt.subplots()
-    order = [w for w in ["before", "during", "after"] if w in df["window"].values]
-    palette = {w: WINDOW_COLORS[w] for w in order}
+    order = [w for w in ["before", "during", "after", "transition"] if w in df["window"].values]
+    palette = {w: WINDOW_COLORS.get(w, "#999999") for w in order}
     sns.boxplot(data=df, x="window", y="latency_ms", order=order,
-                palette=palette, ax=ax)
+                palette=palette, hue="window", legend=False, ax=ax)
     _label_ms(ax)
     ax.set_title("Latency Box Plot")
     fig.tight_layout()
@@ -178,7 +180,8 @@ def plot_cdf(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
         sns.ecdfplot(df["latency_ms"], ax=ax)
     _label_ms(ax)
     ax.set_title("Cumulative Distribution")
-    ax.legend()
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend()
     fig.tight_layout()
     return _save(fig, f"{out_dir}/cdf.{fmt}", fmt)
 
@@ -233,6 +236,52 @@ def plot_qq_comparison(baseline_ms: list[float], experiment_ms: list[float],
 
 
 # ── Markdown report ───────────────────────────────────────────────────
+
+
+def plot_delta_heatmap(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
+    """Heatmap of Δ latency across percentiles and windows."""
+    if "window" not in df.columns:
+        return ""
+    windows = [w for w in ["before", "during", "after"] if w in df["window"].values]
+    if len(windows) < 2:
+        return ""
+
+    percentiles = [50, 90, 95, 99]
+    data = []
+    for p in percentiles:
+        row = []
+        for w in windows:
+            s = df[df["window"] == w]["latency_ms"]
+            row.append(s.quantile(p / 100) if not s.empty else 0)
+        data.append(row)
+
+    arr = np.array(data)
+    # Compute Δ relative to first window
+    delta = arr - arr[:, [0]]
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    im = ax.imshow(delta, cmap="RdBu_r", aspect="auto", vmin=None, vmax=None)
+
+    ax.set_xticks(range(len(windows)))
+    ax.set_xticklabels(windows)
+    ax.set_yticks(range(len(percentiles)))
+    ax.set_yticklabels([f"P{p}" for p in percentiles])
+
+    for i in range(len(percentiles)):
+        for j in range(len(windows)):
+            val = delta[i, j]
+            if j == 0:  # baseline column
+                text = "—"
+            else:
+                text = f"{val:+.3f}"
+            ax.text(j, i, text, ha="center", va="center",
+                    color="white" if abs(val) > delta.max() * 0.5 else "black",
+                    fontsize=9)
+
+    ax.set_title("Δ Latency Across Windows (ms)")
+    fig.colorbar(im, ax=ax, label="Δ (ms)")
+    fig.tight_layout()
+    return _save(fig, f"{out_dir}/delta_heatmap.{fmt}", fmt)
 
 
 def generate_markdown(out_dir: str, metadata: dict | None = None,
@@ -339,6 +388,14 @@ def generate_markdown(out_dir: str, metadata: dict | None = None,
                 "Points on the diagonal line indicate identical distributions."
             ),
         },
+        "delta_heatmap": {
+            "title": "Delta Heatmap",
+            "desc": (
+                "Heatmap showing the change (Δ) in latency across percentiles "
+                "and event windows. Red cells indicate increased latency; "
+                "blue cells indicate improvement."
+            ),
+        },
     }
 
     chart_files = sorted(os.listdir(out_dir))
@@ -411,13 +468,19 @@ def main():
     if p:
         plots.append(p)
 
-    p = plot_percentile_bar(df, args.output_dir, args.fmt)
-    if p:
-        plots.append(p)
+    # Window-dependent plots (only if window data exists)
+    if "window" in df.columns and df["window"].nunique() > 1:
+        p = plot_percentile_bar(df, args.output_dir, args.fmt)
+        if p:
+            plots.append(p)
 
-    p = plot_boxplot(df, args.output_dir, args.fmt)
-    if p:
-        plots.append(p)
+        p = plot_boxplot(df, args.output_dir, args.fmt)
+        if p:
+            plots.append(p)
+
+        p = plot_delta_heatmap(df, args.output_dir, args.fmt)
+        if p:
+            plots.append(p)
 
     p = plot_cdf(df, args.output_dir, args.fmt)
     if p:

@@ -132,11 +132,44 @@ def run_subscriber(config: Config) -> None:
     # Save raw data CSV (for plotter)
     raw_path = "results/latencies.csv"
     os.makedirs("results", exist_ok=True)
+
+    # Assign window labels if event_time is configured
+    if config.event_window.enabled and (
+        config.event_window.event_trigger_time is not None
+    ):
+        # event_trigger_time is Unix realtime (seconds); convert to monotonic
+        # by computing offset between clock sources
+        realtime_now = time.time_ns()
+        monotonic_now = time.monotonic_ns()
+        # Convert event_time (realtime sec) to monotonic ns
+        realtime_target = int(config.event_window.event_trigger_time * 1_000_000_000)
+        offset_ns = monotonic_now - realtime_now
+        t_event_ns = realtime_target + offset_ns
+
+        buf_ns = config.event_window.uncertainty_buffer_ms * 1_000_000
+        t_before_start = t_event_ns - config.event_window.before_duration * 1e9
+        t_during_end = t_event_ns + config.event_window.during_duration * 1e9
+        t_after_end = t_during_end + config.event_window.after_duration * 1e9
+
+        for r in records:
+            t = r["receive_monotonic_ns"]
+            if t < t_event_ns - buf_ns and t >= t_before_start:
+                r["window"] = "before"
+            elif t > t_event_ns + buf_ns and t < t_during_end - buf_ns:
+                r["window"] = "during"
+            elif t > t_during_end + buf_ns and t < t_after_end:
+                r["window"] = "after"
+            else:
+                r["window"] = "transition"
+    else:
+        for r in records:
+            r["window"] = ""
+
     with open(raw_path, "w") as f:
-        f.write("seq,latency_ns,receive_monotonic_ns,receive_realtime_ns,payload_id\n")
+        f.write("seq,latency_ns,receive_monotonic_ns,receive_realtime_ns,payload_id,window\n")
         for r in records:
             f.write(f"{r['seq']},{r['latency_ns']},{r['receive_monotonic_ns']},"
-                    f"{r['receive_realtime_ns']},{r['payload_id']}\n")
+                    f"{r['receive_realtime_ns']},{r['payload_id']},{r['window']}\n")
     print(f"[sub] Raw data saved to {raw_path}", file=sys.stderr)
 
 
@@ -153,6 +186,7 @@ def main():
     parser.add_argument("--warmup", type=int)
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--output", choices=["term", "csv", "json", "md"])
+    parser.add_argument("--event-time", type=float, help="Event trigger time (seconds)")
     parser.add_argument("--config")
     args = parser.parse_args()
 

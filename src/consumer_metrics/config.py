@@ -49,6 +49,7 @@ EVENT_WINDOW_DEFAULTS = {
     "during_duration": 30.0,
     "after_duration": 30.0,
     "uncertainty_buffer_ms": 100.0,
+    "event_trigger_time": None,
 }
 
 COMPARISON_DEFAULTS = {
@@ -96,6 +97,7 @@ class EventWindowConfig:
     during_duration: float = EVENT_WINDOW_DEFAULTS["during_duration"]
     after_duration: float = EVENT_WINDOW_DEFAULTS["after_duration"]
     uncertainty_buffer_ms: float = EVENT_WINDOW_DEFAULTS["uncertainty_buffer_ms"]
+    event_trigger_time: Optional[float] = None
 
 
 @dataclasses.dataclass
@@ -203,7 +205,7 @@ def load(path: Optional[str] = None, cli_args: Optional[dict] = None) -> Config:
         event_window=EventWindowConfig(**raw["event_window"]),
     )
 
-    # Detect mode
+    # Detect mode and auto-enable event window
     if cli_args and cli_args.get("compare"):
         cfg.mode = "compare"
         cfg.comparison.enabled = True
@@ -213,6 +215,10 @@ def load(path: Optional[str] = None, cli_args: Optional[dict] = None) -> Config:
             cfg.comparison.experiment_path = paths[1]
         if cli_args.get("noise_threshold"):
             cfg.comparison.noise_threshold_ms = cli_args["noise_threshold"]
+
+    # Auto-enable event window if event_trigger_time is set
+    if cfg.event_window.event_trigger_time is not None:
+        cfg.event_window.enabled = True
 
     validate(cfg)
     return cfg
