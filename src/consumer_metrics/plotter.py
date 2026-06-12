@@ -237,14 +237,32 @@ def plot_qq_comparison(baseline_ms: list[float], experiment_ms: list[float],
 
 def generate_markdown(out_dir: str, metadata: dict | None = None,
                       event_window: dict | None = None,
-                      comparison: dict | None = None) -> str:
-    """Generate a Markdown report file with embedded chart references."""
+                      comparison: dict | None = None,
+                      stats: dict | None = None) -> str:
+    """Generate a Markdown report file with embedded chart references and analysis."""
     lines = ["# MQTT Latency Test Report\n"]
 
     if metadata:
         lines.append("## Test Information\n")
         for k, v in metadata.items():
             lines.append(f"- **{k}**: {v}")
+        lines.append("")
+
+    if stats:
+        lines.append("## Summary Statistics\n")
+        lines.append(f"| Metric | Value |")
+        lines.append(f"|--------|-------|")
+        lines.append(f"| Count | {stats.get('count', '-')} |")
+        lines.append(f"| Min | {stats.get('min_ms', 0):.3f} ms |")
+        lines.append(f"| P50 | {stats.get('p50_ms', 0):.3f} ms |")
+        lines.append(f"| P95 | {stats.get('p95_ms', 0):.3f} ms |")
+        lines.append(f"| P99 | {stats.get('p99_ms', 0):.3f} ms |")
+        lines.append(f"| Max | {stats.get('max_ms', 0):.3f} ms |")
+        lines.append(f"| Avg | {stats.get('avg_ms', 0):.3f} ms |")
+        lines.append(f"| Stddev | {stats.get('stddev_ms', 0):.3f} ms |")
+        lines.append(f"| Throughput | {stats.get('throughput', 0):.1f} msg/s |")
+        if stats.get('loss_rate', 0) > 0:
+            lines.append(f"| Loss Rate | {stats.get('loss_rate', 0)*100:.2f}% |")
         lines.append("")
 
     if event_window:
@@ -268,12 +286,72 @@ def generate_markdown(out_dir: str, metadata: dict | None = None,
         lines.append("")
 
     lines.append("## Charts\n")
+
+    # Describe each chart with computed data
+    chart_meta = {
+        "timeseries": {
+            "title": "Latency Time Series",
+            "desc": (
+                "Scatter plot of individual message latencies over time. "
+                "Shows whether latency is stable, trending, or has sudden spikes."
+            ),
+        },
+        "distribution": {
+            "title": "Latency Distribution",
+            "desc": (
+                "Histogram with kernel density estimate (KDE). "
+                "Reveals the shape of the latency distribution — "
+                "whether it is unimodal, multimodal, skewed, or has multiple clusters."
+            ),
+        },
+        "cdf": {
+            "title": "Cumulative Distribution Function",
+            "desc": (
+                "CDF showing the proportion of messages below each latency value. "
+                "Read percentiles directly from the curve."
+            ),
+        },
+        "percentile_bar": {
+            "title": "Percentile Comparison",
+            "desc": (
+                "Grouped bar chart comparing P50, P95, and P99 across event windows. "
+                "Best for quick before/during/after comparison."
+            ),
+        },
+        "boxplot": {
+            "title": "Box Plot",
+            "desc": (
+                "Box-and-whisker plot showing median, quartiles, and outliers "
+                "for each window."
+            ),
+        },
+        "comparison_ci": {
+            "title": "Baseline vs Experiment",
+            "desc": (
+                "Side-by-side percentile comparison between baseline and experiment runs. "
+                "Overlapping bars indicate no significant change."
+            ),
+        },
+        "comparison_qq": {
+            "title": "Q-Q Plot",
+            "desc": (
+                "Quantile-quantile plot of experiment vs baseline latencies. "
+                "Points on the diagonal line indicate identical distributions."
+            ),
+        },
+    }
+
     chart_files = sorted(os.listdir(out_dir))
     for fname in chart_files:
-        if fname.endswith((".png", ".svg")) and os.path.isfile(os.path.join(out_dir, fname)):
-            label = fname.replace(f".{fname.split('.')[-1]}", "").replace("_", " ").title()
-            lines.append(f"![{label}]({fname})")
-            lines.append("")
+        base = fname.rsplit(".", 1)[0]
+        ext = fname.rsplit(".", 1)[-1]
+        if ext not in ("png", "svg"):
+            continue
+        meta = chart_meta.get(base)
+        if meta:
+            lines.append(f"### {meta['title']}\n")
+            lines.append(f"{meta['desc']}\n")
+        lines.append(f"![{meta['title'] if meta else base}]({fname})\n")
 
     content = "\n".join(lines)
     report_path = os.path.join(out_dir, "report.md")
@@ -348,7 +426,20 @@ def main():
     for p in plots:
         print(f"  {os.path.basename(p)}")
 
-    md = generate_markdown(args.output_dir)
+    # Compute stats for report
+    stats = {
+        "count": len(df),
+        "min_ms": float(df["latency_ms"].min()),
+        "max_ms": float(df["latency_ms"].max()),
+        "avg_ms": float(df["latency_ms"].mean()),
+        "stddev_ms": float(df["latency_ms"].std()),
+        "p50_ms": float(df["latency_ms"].quantile(0.50)),
+        "p95_ms": float(df["latency_ms"].quantile(0.95)),
+        "p99_ms": float(df["latency_ms"].quantile(0.99)),
+        "throughput": len(df) / (df["t_sec"].max() - df["t_sec"].min()) if len(df) > 1 else 0,
+    }
+
+    md = generate_markdown(args.output_dir, stats=stats)
     print(f"  {os.path.basename(md)}")
     print(f"\nAll outputs saved to {args.output_dir}/")
 
