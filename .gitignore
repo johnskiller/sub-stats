@@ -19,3 +19,6 @@ build/
 # Environment
 .env
 .env.local
+
+# IDE / tools
+.reasonix/
