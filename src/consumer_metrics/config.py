@@ -10,10 +10,9 @@ from __future__ import annotations
 import dataclasses
 import os
 import sys
-from typing import Any, Optional
+from typing import Any
 
 import yaml
-
 
 # Defaults ###############################################################
 
@@ -59,6 +58,7 @@ COMPARISON_DEFAULTS = {
 
 # Dataclasses ############################################################
 
+
 @dataclasses.dataclass
 class MqttConfig:
     host: str = MQTT_DEFAULTS["host"]
@@ -67,8 +67,8 @@ class MqttConfig:
     qos: int = MQTT_DEFAULTS["qos"]
     client_id_prefix: str = MQTT_DEFAULTS["client_id_prefix"]
     clean_session: bool = MQTT_DEFAULTS["clean_session"]
-    username: Optional[str] = None
-    password: Optional[str] = None
+    username: str | None = None
+    password: str | None = None
     connect_timeout: float = MQTT_DEFAULTS["connect_timeout"]
 
 
@@ -97,7 +97,7 @@ class EventWindowConfig:
     during_duration: float = EVENT_WINDOW_DEFAULTS["during_duration"]
     after_duration: float = EVENT_WINDOW_DEFAULTS["after_duration"]
     uncertainty_buffer_ms: float = EVENT_WINDOW_DEFAULTS["uncertainty_buffer_ms"]
-    event_trigger_time: Optional[float] = None
+    event_trigger_time: float | None = None
 
 
 @dataclasses.dataclass
@@ -119,6 +119,7 @@ class Config:
 
 
 # Validation #############################################################
+
 
 def validate(cfg: Config) -> None:
     errors: list[str] = []
@@ -147,6 +148,7 @@ def validate(cfg: Config) -> None:
 
 # Loader #################################################################
 
+
 def _merge(base: dict, override: dict) -> dict:
     """Deep merge override into base."""
     result = dict(base)
@@ -158,7 +160,7 @@ def _merge(base: dict, override: dict) -> dict:
     return result
 
 
-def load(path: Optional[str] = None, cli_args: Optional[dict] = None) -> Config:
+def load(path: str | None = None, cli_args: dict | None = None) -> Config:
     """Load config from YAML + CLI overrides."""
 
     # Start with defaults

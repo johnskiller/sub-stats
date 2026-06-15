@@ -59,18 +59,18 @@ class Subscriber:
             print(f"[sub] Short payload: {len(data)} < {HEADER_SIZE}", file=sys.stderr)
             return
 
-        ts_ns, seq, k6_realtime_ns, payload_id = struct.unpack(
-            HEADER_FMT, data[:HEADER_SIZE]
-        )
+        ts_ns, seq, k6_realtime_ns, payload_id = struct.unpack(HEADER_FMT, data[:HEADER_SIZE])
         latency_ns = now_ns - ts_ns
 
-        self._received.append({
-            "seq": seq,
-            "latency_ns": latency_ns,
-            "receive_monotonic_ns": now_ns,
-            "receive_realtime_ns": now_realtime_ns,
-            "payload_id": payload_id,
-        })
+        self._received.append(
+            {
+                "seq": seq,
+                "latency_ns": latency_ns,
+                "receive_monotonic_ns": now_ns,
+                "receive_realtime_ns": now_realtime_ns,
+                "payload_id": payload_id,
+            }
+        )
 
         # Progress indicator
         n = len(self._received)
@@ -82,8 +82,11 @@ class Subscriber:
             self._client.disconnect()
 
     def run(self) -> list[dict]:
-        print(f"[sub] Subscribing to {self._topic} (QoS {self._qos}), "
-              f"expecting {self._expected} messages ...", file=sys.stderr)
+        print(
+            f"[sub] Subscribing to {self._topic} (QoS {self._qos}), "
+            f"expecting {self._expected} messages ...",
+            file=sys.stderr,
+        )
 
         self._client.connect(self._host, self._port, keepalive=60)
         self._client.loop_start()
@@ -96,7 +99,7 @@ class Subscriber:
         return self._received
 
 
-def run_subscriber(config: Config) -> None:
+def run_subscriber(config: Config, output_path: str | None = None) -> None:
     sub = Subscriber(config)
     records = sub.run()
 
@@ -126,17 +129,25 @@ def run_subscriber(config: Config) -> None:
         "sent": config.test.message_count,
     }
 
+    # Raw latency samples after warmup discard — embedded into the JSON
+    # report so the dual-run comparison can run scipy tests on them.
+    raw_for_json = latencies_ns[config.test.warmup_count :] if latencies_ns else []
+
     # Save summary report
-    output(stats, mode=config.output.mode, metadata=metadata)
+    output(
+        stats,
+        mode=config.output.mode,
+        path=output_path,
+        metadata=metadata,
+        latencies_ns=raw_for_json,
+    )
 
     # Save raw data CSV (for plotter)
     raw_path = "results/latencies.csv"
     os.makedirs("results", exist_ok=True)
 
     # Assign window labels if event_time is configured
-    if config.event_window.enabled and (
-        config.event_window.event_trigger_time is not None
-    ):
+    if config.event_window.enabled and (config.event_window.event_trigger_time is not None):
         # event_trigger_time is Unix realtime (seconds); convert to monotonic
         # by computing offset between clock sources
         realtime_now = time.time_ns()
@@ -168,14 +179,15 @@ def run_subscriber(config: Config) -> None:
     with open(raw_path, "w") as f:
         f.write("seq,latency_ns,receive_monotonic_ns,receive_realtime_ns,payload_id,window\n")
         for r in records:
-            f.write(f"{r['seq']},{r['latency_ns']},{r['receive_monotonic_ns']},"
-                    f"{r['receive_realtime_ns']},{r['payload_id']},{r['window']}\n")
+            f.write(
+                f"{r['seq']},{r['latency_ns']},{r['receive_monotonic_ns']},"
+                f"{r['receive_realtime_ns']},{r['payload_id']},{r['window']}\n"
+            )
     print(f"[sub] Raw data saved to {raw_path}", file=sys.stderr)
 
 
 def main():
     """CLI entry for standalone subscriber (also called by mqtt-tester)."""
-    import argparse
     parser = argparse.ArgumentParser(description="MQTT Subscriber")
     parser.add_argument("--broker")
     parser.add_argument("--port", type=int)
@@ -185,15 +197,17 @@ def main():
     parser.add_argument("--size", type=int)
     parser.add_argument("--warmup", type=int)
     parser.add_argument("--timeout", type=float)
-    parser.add_argument("--output", choices=["term", "csv", "json", "md"])
+    parser.add_argument("--output", "-o", choices=["term", "csv", "json", "md"])
+    parser.add_argument("--output-path")
     parser.add_argument("--event-time", type=float, help="Event trigger time (seconds)")
     parser.add_argument("--config")
     args = parser.parse_args()
 
     from consumer_metrics.config import load as load_config
+
     cli = {k: v for k, v in vars(args).items() if v is not None}
     cfg = load_config(cli.get("config"), cli)
-    run_subscriber(cfg)
+    run_subscriber(cfg, output_path=args.output_path)
 
 
 if __name__ == "__main__":

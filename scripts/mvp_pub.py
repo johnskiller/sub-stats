@@ -6,11 +6,11 @@ Will be replaced by k6 + xk6-mqtt in production.
 """
 
 import argparse
+import random
 import struct
 import subprocess
 import sys
 import time
-import random
 
 HEADER_FMT = "!qqqI"  # int64, uint64, int64, uint32 — all big-endian
 HEADER_SIZE = struct.calcsize(HEADER_FMT)

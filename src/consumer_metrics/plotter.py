@@ -10,11 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
-from datetime import datetime, timezone
-from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")  # headless, no GUI needed
 
 import matplotlib.pyplot as plt
@@ -25,18 +23,20 @@ import seaborn as sns
 # ── Global style ──────────────────────────────────────────────────────
 
 sns.set_theme(style="whitegrid", palette="muted", font_scale=1.1)
-plt.rcParams.update({
-    "figure.dpi": 150,
-    "figure.figsize": (10, 6),
-    "font.family": "sans-serif",
-    "axes.titlesize": 14,
-    "axes.labelsize": 11,
-})
+plt.rcParams.update(
+    {
+        "figure.dpi": 150,
+        "figure.figsize": (10, 6),
+        "font.family": "sans-serif",
+        "axes.titlesize": 14,
+        "axes.labelsize": 11,
+    }
+)
 
 WINDOW_COLORS = {
-    "before": "#4C72B0",   # blue
-    "during": "#DD8452",   # orange-red
-    "after":  "#55A868",   # green
+    "before": "#4C72B0",  # blue
+    "during": "#DD8452",  # orange-red
+    "after": "#55A868",  # green
     "transition": "#CCCCCC",
 }
 
@@ -78,8 +78,9 @@ def _label_ms(ax, data_col="latency_ms"):
 # ── Single-run plots (event window) ───────────────────────────────────
 
 
-def plot_timeseries(df: pd.DataFrame, out_dir: str, fmt: str = "png",
-                    event_time_s: float | None = None) -> str:
+def plot_timeseries(
+    df: pd.DataFrame, out_dir: str, fmt: str = "png", event_time_s: float | None = None
+) -> str:
     """Latency time series with optional event window shading."""
     fig, ax = plt.subplots()
     ax.scatter(df["t_sec"], df["latency_ms"], s=8, alpha=0.6, c="#4C72B0")
@@ -88,8 +89,13 @@ def plot_timeseries(df: pd.DataFrame, out_dir: str, fmt: str = "png",
         for wname, color in WINDOW_COLORS.items():
             subset = df[df["window"] == wname]
             if not subset.empty:
-                ax.axvspan(subset["t_sec"].min(), subset["t_sec"].max(),
-                           alpha=0.08, color=color, label=wname)
+                ax.axvspan(
+                    subset["t_sec"].min(),
+                    subset["t_sec"].max(),
+                    alpha=0.08,
+                    color=color,
+                    label=wname,
+                )
         ax.axvline(event_time_s, color="red", ls="--", lw=1, alpha=0.5)
 
     ax.set_xlabel("Time (s)")
@@ -108,9 +114,15 @@ def plot_distribution(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
         for wname in ["before", "during", "after"]:
             subset = df[df["window"] == wname]
             if not subset.empty:
-                sns.histplot(subset["latency_ms"], kde=True, ax=ax,
-                             color=WINDOW_COLORS[wname], label=wname,
-                             alpha=0.35, bins=40)
+                sns.histplot(
+                    subset["latency_ms"],
+                    kde=True,
+                    ax=ax,
+                    color=WINDOW_COLORS[wname],
+                    label=wname,
+                    alpha=0.35,
+                    bins=40,
+                )
     else:
         sns.histplot(df["latency_ms"], kde=True, ax=ax, bins=40)
     _label_ms(ax)
@@ -159,8 +171,16 @@ def plot_boxplot(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
     fig, ax = plt.subplots()
     order = [w for w in ["before", "during", "after", "transition"] if w in df["window"].values]
     palette = {w: WINDOW_COLORS.get(w, "#999999") for w in order}
-    sns.boxplot(data=df, x="window", y="latency_ms", order=order,
-                palette=palette, hue="window", legend=False, ax=ax)
+    sns.boxplot(
+        data=df,
+        x="window",
+        y="latency_ms",
+        order=order,
+        palette=palette,
+        hue="window",
+        legend=False,
+        ax=ax,
+    )
     _label_ms(ax)
     ax.set_title("Latency Box Plot")
     fig.tight_layout()
@@ -174,8 +194,7 @@ def plot_cdf(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
         for wname in ["before", "during", "after"]:
             subset = df[df["window"] == wname]
             if not subset.empty:
-                sns.ecdfplot(subset["latency_ms"], ax=ax,
-                             color=WINDOW_COLORS[wname], label=wname)
+                sns.ecdfplot(subset["latency_ms"], ax=ax, color=WINDOW_COLORS[wname], label=wname)
     else:
         sns.ecdfplot(df["latency_ms"], ax=ax)
     _label_ms(ax)
@@ -189,8 +208,7 @@ def plot_cdf(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
 # ── Comparison plots (baseline vs experiment) ─────────────────────────
 
 
-def plot_ci_comparison(baseline: dict, experiment: dict,
-                        out_dir: str, fmt: str = "png") -> str:
+def plot_ci_comparison(baseline: dict, experiment: dict, out_dir: str, fmt: str = "png") -> str:
     """P95 confidence interval comparison."""
     fig, ax = plt.subplots()
     metrics_display = ["p50_ms", "p95_ms", "p99_ms"]
@@ -212,8 +230,9 @@ def plot_ci_comparison(baseline: dict, experiment: dict,
     return _save(fig, f"{out_dir}/comparison_ci.{fmt}", fmt)
 
 
-def plot_qq_comparison(baseline_ms: list[float], experiment_ms: list[float],
-                        out_dir: str, fmt: str = "png") -> str:
+def plot_qq_comparison(
+    baseline_ms: list[float], experiment_ms: list[float], out_dir: str, fmt: str = "png"
+) -> str:
     """Q-Q plot: quantiles of experiment vs baseline."""
     min_len = min(len(baseline_ms), len(experiment_ms))
     b_sorted = np.sort(baseline_ms)[:min_len]
@@ -274,9 +293,15 @@ def plot_delta_heatmap(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
                 text = "—"
             else:
                 text = f"{val:+.3f}"
-            ax.text(j, i, text, ha="center", va="center",
-                    color="white" if abs(val) > delta.max() * 0.5 else "black",
-                    fontsize=9)
+            ax.text(
+                j,
+                i,
+                text,
+                ha="center",
+                va="center",
+                color="white" if abs(val) > delta.max() * 0.5 else "black",
+                fontsize=9,
+            )
 
     ax.set_title("Δ Latency Across Windows (ms)")
     fig.colorbar(im, ax=ax, label="Δ (ms)")
@@ -284,10 +309,13 @@ def plot_delta_heatmap(df: pd.DataFrame, out_dir: str, fmt: str = "png") -> str:
     return _save(fig, f"{out_dir}/delta_heatmap.{fmt}", fmt)
 
 
-def generate_markdown(out_dir: str, metadata: dict | None = None,
-                      event_window: dict | None = None,
-                      comparison: dict | None = None,
-                      stats: dict | None = None) -> str:
+def generate_markdown(
+    out_dir: str,
+    metadata: dict | None = None,
+    event_window: dict | None = None,
+    comparison: dict | None = None,
+    stats: dict | None = None,
+) -> str:
     """Generate a Markdown report file with embedded chart references and analysis."""
     lines = ["# MQTT Latency Test Report\n"]
 
@@ -299,8 +327,8 @@ def generate_markdown(out_dir: str, metadata: dict | None = None,
 
     if stats:
         lines.append("## Summary Statistics\n")
-        lines.append(f"| Metric | Value |")
-        lines.append(f"|--------|-------|")
+        lines.append("| Metric | Value |")
+        lines.append("|--------|-------|")
         lines.append(f"| Count | {stats.get('count', '-')} |")
         lines.append(f"| Min | {stats.get('min_ms', 0):.3f} ms |")
         lines.append(f"| P50 | {stats.get('p50_ms', 0):.3f} ms |")
@@ -310,8 +338,8 @@ def generate_markdown(out_dir: str, metadata: dict | None = None,
         lines.append(f"| Avg | {stats.get('avg_ms', 0):.3f} ms |")
         lines.append(f"| Stddev | {stats.get('stddev_ms', 0):.3f} ms |")
         lines.append(f"| Throughput | {stats.get('throughput', 0):.1f} msg/s |")
-        if stats.get('loss_rate', 0) > 0:
-            lines.append(f"| Loss Rate | {stats.get('loss_rate', 0)*100:.2f}% |")
+        if stats.get("loss_rate", 0) > 0:
+            lines.append(f"| Loss Rate | {stats.get('loss_rate', 0) * 100:.2f}% |")
         lines.append("")
 
     if event_window:
@@ -370,8 +398,7 @@ def generate_markdown(out_dir: str, metadata: dict | None = None,
         "boxplot": {
             "title": "Box Plot",
             "desc": (
-                "Box-and-whisker plot showing median, quartiles, and outliers "
-                "for each window."
+                "Box-and-whisker plot showing median, quartiles, and outliers for each window."
             ),
         },
         "comparison_ci": {
@@ -424,16 +451,15 @@ def main():
     parser = argparse.ArgumentParser(
         description="MQTT Latency Plotter - generate charts and reports",
     )
-    parser.add_argument("--input", "-i", required=True,
-                        help="Input CSV file (latencies) or JSON report")
-    parser.add_argument("--output-dir", "-o", default="results",
-                        help="Output directory for charts")
-    parser.add_argument("--event", type=float,
-                        help="Event time in seconds (for window shading)")
-    parser.add_argument("--fmt", choices=["png", "svg"], default="png",
-                        help="Image format")
-    parser.add_argument("--compare", nargs=2, metavar=("BASELINE", "EXPERIMENT"),
-                        help="Compare two JSON reports")
+    parser.add_argument(
+        "--input", "-i", required=True, help="Input CSV file (latencies) or JSON report"
+    )
+    parser.add_argument("--output-dir", "-o", default="results", help="Output directory for charts")
+    parser.add_argument("--event", type=float, help="Event time in seconds (for window shading)")
+    parser.add_argument("--fmt", choices=["png", "svg"], default="png", help="Image format")
+    parser.add_argument(
+        "--compare", nargs=2, metavar=("BASELINE", "EXPERIMENT"), help="Compare two JSON reports"
+    )
     args = parser.parse_args()
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -447,11 +473,14 @@ def main():
         plot_ci_comparison(bl, ex, args.output_dir, args.fmt)
         print(f"  comparison_ci.{args.fmt}")
 
-        generate_markdown(args.output_dir, comparison={
-            "delta_p95_ms": abs(ex.get("p95_ms", 0) - bl.get("p95_ms", 0)),
-            "conclusion": "Compared",
-        })
-        print(f"  report.md")
+        generate_markdown(
+            args.output_dir,
+            comparison={
+                "delta_p95_ms": abs(ex.get("p95_ms", 0) - bl.get("p95_ms", 0)),
+                "conclusion": "Compared",
+            },
+        )
+        print("  report.md")
         return
 
     # Single-run mode — load CSV

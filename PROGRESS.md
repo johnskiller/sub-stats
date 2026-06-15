@@ -12,17 +12,17 @@ Commits: 9 (9885590 → 1d06cbe)
 | Module | Lines | Status | Description |
 |---|---|---|---|
 | `subscriber.py` | 188 | ✅ | MQTT subscriber: connect, receive, parse 28B header, compute latency, save raw CSV with window labels |
-| `mqtt_tester.py` | 85 | ✅ | Unified CLI: subscriber mode (default) + compare mode |
+| `mqtt_tester.py` | 92 | ✅ | Unified CLI: subscriber mode (default) + compare mode; `-o`/`--output-path`; reads raw samples from JSON for compare |
 | `config.py` | 225 | ✅ | YAML + CLI + defaults config with validation, auto-enable event window |
-| `metrics.py` | 268 | ✅ | `compute()` percentiles, `compute_windows()` event window, `compare_runs()` baseline vs experiment |
-| `reporter.py` | 242 | ✅ | Output: terminal table, CSV summary, JSON, Markdown |
+| `metrics.py` | 420 | ✅ | `compute()`, `compute_windows()`, `compare_runs()` (full scipy battery: KS/Mann-Whitney/Levene + Cohen's d + bootstrap P95 CI + 4-evidence verdict); `RunComparison`/`StatTest` dataclasses |
+| `reporter.py` | 290 | ✅ | Output: terminal table, CSV summary, JSON (embeds raw latencies_ns), Markdown; `comparison_terminal` + `comparison_json` |
 | `plotter.py` | 510 | ✅ | Charts: timeseries, distribution, CDF, percentile bar, boxplot, delta heatmap, CI comparison, Q-Q; auto-generates report.md with stats + chart descriptions |
 
 ### Tests
 
 | File | Tests | Status |
 |---|---|---|
-| `tests/test_metrics.py` | 16 | ✅ All pass |
+| `tests/test_metrics.py` | 20 | ✅ All pass (incl. KS/Mann-Whitney/Levene/bootstrap/evidence) |
 
 ### Scripts & Tools
 
@@ -134,11 +134,18 @@ PYTHONPATH=src .venv/bin/python -m pytest tests/ -v
 
 | Priority | Task | Description |
 |---|---|---|
-| **P1** | Fix xk6-mqtt or replace | nil pointer crash in `client_publish.go:25` with k6 v2.0.0-rc1 + xk6-mqtt v0.3.0 |
-| **P2** | Docker Compose | Add mosquitto container for CI/testing |
-| **P3** | CI setup | GitHub Actions: install deps, start mosquitto, run tests |
-| **P4** | Auto-reconnect | Subscriber should handle broker disconnects gracefully |
-| **P5** | Real key-update experiment | Use the tool for its intended purpose |
+| **P1** | Connection robustness | `Subscriber.run()` should catch `ConnectionRefusedError`; clamp negative latency (`max(0, latency)`) — see REVIEW_IMPLEMENTATION.md P1 |
+| **P2** | Fix xk6-mqtt or replace | nil pointer crash in `client_publish.go:25` with k6 v2.0.0-rc1 + xk6-mqtt v0.3.0 |
+| **P3** | Docker Compose | Add mosquitto container for CI/testing |
+| **P4** | CI setup | GitHub Actions: install deps, start mosquitto, run tests |
+| **P5** | Auto-reconnect | Subscriber should handle broker disconnects gracefully |
+| **P6** | Real key-update experiment | Use the tool for its intended purpose |
+
+> ✅ **Done (this session):** `compare_runs` now implements the full PLAN.md
+> statistical methodology — KS / Mann-Whitney / Levene (scipy) + Cohen's d +
+> bootstrap P95 CI + 4-evidence verdict. Raw latencies embed into JSON reports
+> (`--output json`) so the compare path can run the tests. Closes the
+> REVIEW_IMPLEMENTATION.md P2 "统计显著性" recommendation.
 
 ---
 

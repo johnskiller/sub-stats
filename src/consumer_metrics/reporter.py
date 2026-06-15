@@ -7,12 +7,18 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
-import sys
-from datetime import datetime, timezone
-from typing import Any, TextIO
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Any
 
-from consumer_metrics.metrics import WindowLatencyStats, EventWindowReport
+from consumer_metrics.metrics import (
+    EventWindowReport,
+    RunComparison,
+    StatTest,
+    WindowLatencyStats,
+)
 
 
 def _ns_to_ms(ns: float) -> float:
@@ -36,7 +42,7 @@ def _stats_row(stats: WindowLatencyStats) -> dict[str, str]:
         "avg": _fmt_ms(stats.avg_ms),
         "stddev": _fmt_ms(stats.stddev_ms),
         "throughput": f"{stats.throughput:.1f}",
-        "loss_rate": f"{stats.loss_rate*100:.2f}%",
+        "loss_rate": f"{stats.loss_rate * 100:.2f}%",
         "ooo": str(stats.out_of_order_count),
     }
 
@@ -47,7 +53,6 @@ def _stats_row(stats: WindowLatencyStats) -> dict[str, str]:
 def report_terminal(stats: WindowLatencyStats, metadata: dict | None = None) -> str:
     """Format report as terminal-friendly table."""
     lines: list[str] = []
-    sep = "─" * 55
 
     lines.append(f"\n{'═' * 55}")
     lines.append("  MQTT End-to-End Latency Report")
@@ -58,11 +63,10 @@ def report_terminal(stats: WindowLatencyStats, metadata: dict | None = None) -> 
             lines.append(f"  {k}: {v}")
 
     lines.append(f"{'─' * 55}")
-    r = _stats_row(stats)
     lines.append(f"  Sent:      {metadata.get('sent', '?')}" if metadata else "")
     lines.append(f"  Received:  {stats.count}")
     if stats.loss_rate > 0:
-        lines.append(f"  Dropped:   {stats.loss_rate*100:.2f}%")
+        lines.append(f"  Dropped:   {stats.loss_rate * 100:.2f}%")
     lines.append(f"{'─' * 55}")
     lines.append(f"  {'':>8}  {'ms':>8}  {'ns':>12}")
     lines.append(f"  {'──':>8}  {'──':>8}  {'──':>12}")
@@ -85,67 +89,173 @@ def report_terminal(stats: WindowLatencyStats, metadata: dict | None = None) -> 
 def event_window_terminal(report: EventWindowReport, metadata: dict | None = None) -> str:
     """Format event window analysis as terminal table."""
     lines: list[str] = []
-    sep = "─" * 70
     lines.append(f"\n{'═' * 70}")
     lines.append("  MQTT Latency — Event Window Analysis")
     lines.append(f"{'═' * 70}")
     if metadata:
         for k, v in metadata.items():
             lines.append(f"  {k}: {v}")
-    lines.append(f"  Event: {datetime.fromtimestamp(report.event_time_ns / 1e9, tz=timezone.utc).isoformat()}")
-    lines.append(f"{sep}")
+    event_iso = datetime.fromtimestamp(report.event_time_ns / 1e9, tz=UTC).isoformat()
+    lines.append(f"  Event: {event_iso}")
+    lines.append(f"{'─' * 70}")
     lines.append(f"  {'':>10}  {'Before':>10}  {'During':>10}  {'After':>10}  {'Δ(D-B)':>10}")
-    lines.append(f"  {'──':>10}  {'────────':>10}  {'────────':>10}  {'────────':>10}  {'────────':>10}")
-    lines.append(f"  {'Count':>10}  {report.before.count:>10}  {report.during.count:>10}  {report.after.count:>10}")
-    lines.append(f"  {'P50':>10}  {report.before.p50_ms:>10.3f}  {report.during.p50_ms:>10.3f}  {report.after.p50_ms:>10.3f}  {report.delta_p50_ms:>+9.3f}")
-    lines.append(f"  {'P95':>10}  {report.before.p95_ms:>10.3f}  {report.during.p95_ms:>10.3f}  {report.after.p95_ms:>10.3f}  {report.delta_p95_ms:>+9.3f}")
-    lines.append(f"  {'P99':>10}  {report.before.p99_ms:>10.3f}  {report.during.p99_ms:>10.3f}  {report.after.p99_ms:>10.3f}  {report.delta_p99_ms:>+9.3f}")
-    lines.append(f"  {'Avg':>10}  {report.before.avg_ms:>10.3f}  {report.during.avg_ms:>10.3f}  {report.after.avg_ms:>10.3f}  {report.delta_avg_ms:>+9.3f}")
-    lines.append(f"  {'Stddev':>10}  {report.before.stddev_ms:>10.3f}  {report.during.stddev_ms:>10.3f}  {report.after.stddev_ms:>10.3f}  {report.delta_stddev_ms:>+9.3f}")
+    lines.append(
+        f"  {'──':>10}  {'────────':>10}  {'────────':>10}  {'────────':>10}  {'────────':>10}"
+    )
+    lines.append(
+        f"  {'Count':>10}  {report.before.count:>10}  "
+        f"{report.during.count:>10}  {report.after.count:>10}"
+    )
+
+    def _wrow(label: str, b: float, d: float, a: float, delta: float) -> str:
+        return f"  {label:>10}  {b:>10.3f}  {d:>10.3f}  {a:>10.3f}  {delta:>+9.3f}"
+
+    lines.append(
+        _wrow(
+            "P50",
+            report.before.p50_ms,
+            report.during.p50_ms,
+            report.after.p50_ms,
+            report.delta_p50_ms,
+        )
+    )
+    lines.append(
+        _wrow(
+            "P95",
+            report.before.p95_ms,
+            report.during.p95_ms,
+            report.after.p95_ms,
+            report.delta_p95_ms,
+        )
+    )
+    lines.append(
+        _wrow(
+            "P99",
+            report.before.p99_ms,
+            report.during.p99_ms,
+            report.after.p99_ms,
+            report.delta_p99_ms,
+        )
+    )
+    lines.append(
+        _wrow(
+            "Avg",
+            report.before.avg_ms,
+            report.during.avg_ms,
+            report.after.avg_ms,
+            report.delta_avg_ms,
+        )
+    )
+    lines.append(
+        _wrow(
+            "Stddev",
+            report.before.stddev_ms,
+            report.during.stddev_ms,
+            report.after.stddev_ms,
+            report.delta_stddev_ms,
+        )
+    )
     lines.append(f"{'═' * 70}\n")
     return "\n".join(lines)
 
 
-def comparison_terminal(comparison: dict, baseline: WindowLatencyStats,
-                         experiment: WindowLatencyStats, metadata: dict | None = None) -> str:
-    """Format baseline vs experiment comparison."""
+def comparison_terminal(
+    comparison: RunComparison,
+    baseline: WindowLatencyStats | None = None,
+    experiment: WindowLatencyStats | None = None,
+    metadata: dict | None = None,
+) -> str:
+    """Format a RunComparison as a terminal report.
+
+    ``baseline``/``experiment`` are accepted for call-site compatibility but
+    ignored — the RunComparison already carries them.
+    """
+    c = comparison
+    cohens_d = c.cohens_d
+    b_ci = c.baseline_p95_ci
+    e_ci = c.experiment_p95_ci
+
+    def _mark(ok: bool) -> str:
+        return "✓" if ok else "✗"
+
+    def _pval_line(label: str, test: StatTest | None) -> str:
+        if test is None:
+            return f"  {label:<14} {'n/a (no raw data)':>34}"
+        return (
+            f"  {label:<14} stat={test.statistic:>8.4f}  p={test.p_value:.4f}  {_mark(test.passed)}"
+        )
+
+    def _row(label: str, b_ms: float, e_ms: float, d_ms: float) -> str:
+        return f"  {label:>10}  {b_ms:>12.3f}  {e_ms:>12.3f}  {d_ms:>+9.3f}"
+
     lines: list[str] = []
-    lines.append(f"\n{'═' * 55}")
-    lines.append("  MQTT Latency — Baseline vs Experiment")
-    lines.append(f"{'═' * 55}")
+    lines.append(f"\n{'═' * 68}")
+    lines.append("  MQTT Latency — Baseline vs Experiment Comparison")
+    lines.append(f"{'═' * 68}")
     if metadata:
         for k, v in metadata.items():
             lines.append(f"  {k}: {v}")
-    lines.append(f"{'─' * 55}")
-    lines.append(f"  {'':>10}  {'Baseline':>10}  {'Exp':>10}  {'Δ':>10}")
-    lines.append(f"  {'──':>10}  {'────────':>10}  {'───':>10}  {'──':>10}")
-    lines.append(f"  {'Count':>10}  {baseline.count:>10}  {experiment.count:>10}")
-    lines.append(f"  {'P50':>10}  {baseline.p50_ms:>10.3f}  {experiment.p50_ms:>10.3f}  {comparison['delta_p50_ms']:>+9.3f}")
-    lines.append(f"  {'P95':>10}  {baseline.p95_ms:>10.3f}  {experiment.p95_ms:>10.3f}  {comparison['delta_p95_ms']:>+9.3f}")
-    lines.append(f"  {'P99':>10}  {baseline.p99_ms:>10.3f}  {experiment.p99_ms:>10.3f}  {comparison['delta_p99_ms']:>+9.3f}")
-    lines.append(f"  {'Avg':>10}  {baseline.avg_ms:>10.3f}  {experiment.avg_ms:>10.3f}  {comparison['delta_avg_ms']:>+9.3f}")
-    lines.append(f"  {'Stddev':>10}  {baseline.stddev_ms:>10.3f}  {experiment.stddev_ms:>10.3f}  {comparison['delta_stddev_ms']:>+9.3f}")
-    lines.append(f"{'─' * 55}")
-    lines.append(f"  Noise Threshold: {comparison['noise_threshold_ms']:.3f} ms")
-    lines.append(f"  ΔP95 within threshold: {'✓' if comparison['within_threshold'] else '✗'}")
-    lines.append(f"  Conclusion: {comparison['conclusion']}")
-    lines.append(f"{'═' * 55}\n")
+    lines.append(f"{'─' * 68}")
+    lines.append(f"  {'':>10}  {'Baseline':>12}  {'Experiment':>12}  {'Δ':>10}")
+    lines.append(f"  {'──':>10}  {'────────':>12}  {'──────────':>12}  {'──':>10}")
+    lines.append(f"  {'Count':>10}  {c.baseline.count:>12}  {c.experiment.count:>12}")
+    lines.append(_row("P50", c.baseline.p50_ms, c.experiment.p50_ms, c.delta_p50_ms))
+    lines.append(_row("P95", c.baseline.p95_ms, c.experiment.p95_ms, c.delta_p95_ms))
+    lines.append(_row("P99", c.baseline.p99_ms, c.experiment.p99_ms, c.delta_p99_ms))
+    lines.append(_row("Avg", c.baseline.avg_ms, c.experiment.avg_ms, c.delta_avg_ms))
+    lines.append(_row("Stddev", c.baseline.stddev_ms, c.experiment.stddev_ms, c.delta_stddev_ms))
+    lines.append(f"{'─' * 68}")
+    lines.append("  Statistical Tests:")
+    lines.append(_pval_line("KS test", c.ks))
+    lines.append(_pval_line("Mann-Whitney", c.mann_whitney))
+    lines.append(_pval_line("Levene", c.levene))
+    if math.isnan(cohens_d):
+        lines.append(f"  {'Cohen\u0027s d':<14} {'n/a (no raw data)':>34}")
+    else:
+        negligible = abs(cohens_d) < 0.2
+        tag = "negligible" if negligible else "notable"
+        lines.append(f"  {'Cohen\u0027s d':<14} {cohens_d:>8.4f}  ({tag})  {_mark(negligible)}")
+    lines.append(f"{'─' * 68}")
+    lines.append("  P95 Confidence Intervals (95% bootstrap):")
+    lines.append(f"    Baseline:     ({b_ci[0]:.3f}, {b_ci[1]:.3f}) ms")
+    lines.append(f"    Experiment:   ({e_ci[0]:.3f}, {e_ci[1]:.3f}) ms")
+    ov = "Yes" if c.p95_ci_overlap else "No"
+    lines.append(f"    Overlap:      {ov}  {_mark(c.p95_ci_overlap)}")
+    lines.append(f"{'─' * 68}")
+    lines.append(f"  Noise Threshold: {c.noise_threshold_ms:.3f} ms")
+    lines.append(f"  Evidence ({c.evidence_passed}/4):")
+    for line in c.evidence_details:
+        lines.append(f"    {line}")
+    lines.append(f"{'─' * 68}")
+    lines.append(f"  ★ CONCLUSION: {c.conclusion}")
+    lines.append(f"{'═' * 68}\n")
     return "\n".join(lines)
+
+
+def comparison_json(comparison: RunComparison, path: str, metadata: dict | None = None) -> str:
+    """Write a RunComparison to JSON (dual-run verification report)."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    data = {
+        "metadata": metadata or {},
+        "comparison": comparison.to_dict(),
+    }
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+    return f"JSON written to {path}"
 
 
 # ── CSV ───────────────────────────────────────────────────────────────
 
 
-def report_csv(stats: WindowLatencyStats, path: str,
-               metadata: dict | None = None) -> str:
+def report_csv(stats: WindowLatencyStats, path: str, metadata: dict | None = None) -> str:
     """Write CSV report and return as string."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", newline="") as f:
         if metadata:
-            f.write(f"# broker={metadata.get('broker','')}\n")
-            f.write(f"# topic={metadata.get('topic','')}\n")
-            f.write(f"# qos={metadata.get('qos','')}\n")
-            f.write(f"# sent={metadata.get('sent','')},received={stats.count}\n")
+            f.write(f"# broker={metadata.get('broker', '')}\n")
+            f.write(f"# topic={metadata.get('topic', '')}\n")
+            f.write(f"# qos={metadata.get('qos', '')}\n")
+            f.write(f"# sent={metadata.get('sent', '')},received={stats.count}\n")
         writer = csv.writer(f)
         writer.writerow(["metric", "value_ms", "value_ns"])
         for field in ["min", "p50", "p90", "p95", "p99", "p999", "max", "avg", "stddev"]:
@@ -178,14 +288,26 @@ def _stats_json(stats: WindowLatencyStats) -> dict[str, Any]:
     }
 
 
-def report_json(stats: WindowLatencyStats, path: str,
-                metadata: dict | None = None) -> str:
-    """Write JSON report."""
+def report_json(
+    stats: WindowLatencyStats,
+    path: str,
+    metadata: dict | None = None,
+    latencies_ns: Sequence[float] | None = None,
+) -> str:
+    """Write JSON report.
+
+    When ``latencies_ns`` is supplied the raw latency samples are embedded
+    under ``samples.latencies_ns`` so that the dual-run comparison can feed
+    them to scipy (KS / Mann-Whitney / Levene / bootstrap CI) — summary
+    stats alone are not enough to run those tests.
+    """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     data: dict[str, Any] = {
         "metadata": metadata or {},
         "summary": _stats_json(stats),
     }
+    if latencies_ns is not None:
+        data["samples"] = {"latencies_ns": [int(x) for x in latencies_ns]}
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
     return f"JSON written to {path}"
@@ -194,8 +316,7 @@ def report_json(stats: WindowLatencyStats, path: str,
 # ── Markdown ──────────────────────────────────────────────────────────
 
 
-def report_markdown(stats: WindowLatencyStats, path: str,
-                    metadata: dict | None = None) -> str:
+def report_markdown(stats: WindowLatencyStats, path: str, metadata: dict | None = None) -> str:
     """Write Markdown report."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
 
@@ -215,7 +336,7 @@ def report_markdown(stats: WindowLatencyStats, path: str,
         lines.append(f"| {field} | {ms:.3f} | {ns:.0f} |")
 
     lines.append(f"\n**Throughput**: {stats.throughput:.1f} msg/s")
-    lines.append(f"**丢包率**: {stats.loss_rate*100:.2f}%")
+    lines.append(f"**丢包率**: {stats.loss_rate * 100:.2f}%")
     lines.append(f"**乱序数**: {stats.out_of_order_count}")
 
     content = "\n".join(lines)
@@ -227,8 +348,13 @@ def report_markdown(stats: WindowLatencyStats, path: str,
 # ── Dispatcher ────────────────────────────────────────────────────────
 
 
-def output(stats: WindowLatencyStats, mode: str = "term",
-           path: str | None = None, metadata: dict | None = None) -> None:
+def output(
+    stats: WindowLatencyStats,
+    mode: str = "term",
+    path: str | None = None,
+    metadata: dict | None = None,
+    latencies_ns: Sequence[float] | None = None,
+) -> None:
     """Dispatch to the appropriate output format."""
     if mode == "term":
         print(report_terminal(stats, metadata))
@@ -237,7 +363,7 @@ def output(stats: WindowLatencyStats, mode: str = "term",
         print(report_csv(stats, p, metadata))
     elif mode == "json":
         p = path or "results/report.json"
-        print(report_json(stats, p, metadata))
+        print(report_json(stats, p, metadata, latencies_ns=latencies_ns))
     elif mode == "md":
         p = path or "results/report.md"
         print(report_markdown(stats, p, metadata))
