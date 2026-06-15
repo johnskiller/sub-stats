@@ -48,7 +48,7 @@ class Subscriber:
             self._client.subscribe(self._topic, self._qos)
         else:
             print(f"[sub] Connection failed (rc={rc})", file=sys.stderr)
-            sys.exit(1)
+            self._done = True
 
     def _on_message(self, _client, _userdata, msg):
         now_ns = time.monotonic_ns()
@@ -60,7 +60,7 @@ class Subscriber:
             return
 
         ts_ns, seq, k6_realtime_ns, payload_id = struct.unpack(HEADER_FMT, data[:HEADER_SIZE])
-        latency_ns = now_ns - ts_ns
+        latency_ns = max(0, now_ns - ts_ns)  # clamp negative from clock skew
 
         self._received.append(
             {
@@ -88,7 +88,22 @@ class Subscriber:
             file=sys.stderr,
         )
 
-        self._client.connect(self._host, self._port, keepalive=60)
+        try:
+            self._client.connect(self._host, self._port, keepalive=60)
+        except ConnectionRefusedError:
+            print(
+                f"[sub] ERROR: Connection refused — is the broker running at "
+                f"{self._host}:{self._port}?",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        except OSError as e:
+            print(
+                f"[sub] ERROR: Could not connect to {self._host}:{self._port}: {e}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
         self._client.loop_start()
 
         deadline = time.monotonic() + self._timeout

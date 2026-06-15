@@ -1,6 +1,6 @@
 """
 Output formatting for latency reports.
-Supports: terminal (term), CSV, JSON, Markdown (md).
+Supports: terminal (term), CSV, JSON, Markdown (md), aggregation comparisons.
 """
 
 from __future__ import annotations
@@ -242,6 +242,73 @@ def comparison_json(comparison: RunComparison, path: str, metadata: dict | None 
     with open(path, "w") as f:
         json.dump(data, f, indent=2)
     return f"JSON written to {path}"
+
+
+# ── Aggregation-aware output ──────────────────────────────────────────
+
+
+def _short_path(path: str, max_len: int = 50) -> str:
+    """Truncate a long file path for display."""
+    if len(path) <= max_len:
+        return path
+    return "…" + path[-(max_len - 1):]
+
+
+def aggregation_terminal(
+    baseline_group: Any,  # aggregator.ReportGroup (avoid circular import)
+    experiment_group: Any,
+    comparison: RunComparison | None = None,
+    dynamic_threshold_ms: float | None = None,
+    metadata: dict | None = None,
+) -> str:
+    """Format an aggregated comparison for the terminal.
+
+    Shows per-run P95 breakdown, dynamic threshold info, and optionally
+    appends the full comparison table.
+    """
+    lines: list[str] = []
+    lines.append(f"\n{'═' * 68}")
+    lines.append("  MQTT Latency — Aggregated Multi-Run Comparison")
+    lines.append(f"{'═' * 68}")
+
+    if metadata:
+        for k, v in metadata.items():
+            lines.append(f"  {k}: {v}")
+
+    def _dump_group(group: Any) -> None:
+        lines.append(f"{'─' * 68}")
+        lines.append(f"  {group.name.title()} Group — {group.count} run(s)")
+        for i, (p, p95) in enumerate(zip(group.paths, group.individual_p95s_ms, strict=True)):
+            lines.append(f"    [{i + 1}] {_short_path(p)}  P95={p95:.3f} ms")
+        merged = group.merged_latencies
+        if merged is not None:
+            lines.append("    ─────────────────────────────────────────")
+            lines.append(
+                f"    Merged: {len(merged):,} samples  "
+                f"P95={group.merged_stats.p95_ms:.3f} ms"
+            )
+        else:
+            lines.append("    ─────────────────────────────────────────")
+            lines.append("    (no raw samples — summary stats averaged)")
+
+    _dump_group(baseline_group)
+    _dump_group(experiment_group)
+
+    if dynamic_threshold_ms is not None and dynamic_threshold_ms > 0:
+        p95s = baseline_group.individual_p95s_ms
+        if len(p95s) >= 2:
+            import numpy as np
+            stddev = float(np.std(p95s, ddof=1))
+            lines.append(f"{'─' * 68}")
+            lines.append(f"  Dynamic Threshold: 3 × {stddev:.3f} ms (baseline P95 σ) = "
+                         f"{3 * stddev:.3f} ms, floored at 1.000 ms")
+            lines.append(f"  ─> noise_threshold = {dynamic_threshold_ms:.3f} ms")
+
+    if comparison is not None:
+        lines.append("")
+        lines.append(comparison_terminal(comparison, metadata=None))
+
+    return "\n".join(lines)
 
 
 # ── CSV ───────────────────────────────────────────────────────────────

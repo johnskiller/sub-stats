@@ -3,13 +3,12 @@ MQTT End-to-End Latency Tester — CLI entry point.
 
 Modes:
   subscriber (default)  — receive messages and measure latency
-  compare              — compare two JSON reports (baseline vs experiment)
+  compare              — compare two JSON reports (or directories/globs)
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 
 
@@ -41,10 +40,19 @@ def main():
     parser.add_argument("--config", help="YAML config file path")
     # Compare mode
     parser.add_argument(
-        "--compare", nargs=2, metavar=("BASELINE", "EXPERIMENT"), help="Compare two JSON reports"
+        "--compare", nargs=2, metavar=("BASELINE", "EXPERIMENT"),
+        help="Compare two JSON reports, directories of reports, or glob "
+        "patterns. Directories are scanned for *.json files. "
+        "Multiple files in each group are merged (latencies concatenated) "
+        "for aggregate statistics. With ≥2 baseline files, a dynamic "
+        "noise threshold is computed automatically.",
     )
     parser.add_argument(
-        "--noise-threshold", type=float, default=0, help="Noise threshold in ms (0=auto)"
+        "--noise-threshold", type=float, default=0,
+        help="Noise threshold in ms (0=auto/dynamic). When multiple "
+        "baselines are available and --noise-threshold is not set, "
+        "the threshold is computed dynamically as "
+        "max(3 × stddev(baseline_P95s), 1.0 ms).",
     )
 
     args = parser.parse_args()
@@ -73,69 +81,88 @@ def _run_subscriber(args: argparse.Namespace, cli: dict) -> None:
 
 
 def _run_comparison(
-    baseline_path: str,
-    experiment_path: str,
+    baseline_source: str,
+    experiment_source: str,
     noise_threshold: float,
     output_mode: str | None = None,
     output_path: str | None = None,
 ) -> None:
-    from consumer_metrics.metrics import WindowLatencyStats, compare_runs
-    from consumer_metrics.reporter import comparison_json, comparison_terminal
+    from consumer_metrics.aggregator import (
+        compute_dynamic_threshold,
+        load_reports,
+    )
+    from consumer_metrics.metrics import compare_runs
+    from consumer_metrics.reporter import (
+        aggregation_terminal,
+        comparison_json,
+    )
 
-    def load_report(path: str) -> tuple[WindowLatencyStats, list[int] | None]:
-        """Load summary + optional raw latencies_ns from a JSON report."""
-        with open(path) as f:
-            data = json.load(f)
-        s = data["summary"]
-        stats = WindowLatencyStats(
-            window_name="all",
-            count=s["count"],
-            min_ns=s["min_ms"] * 1_000_000,
-            max_ns=s["max_ms"] * 1_000_000,
-            avg_ns=s["avg_ms"] * 1_000_000,
-            stddev_ns=s["stddev_ms"] * 1_000_000,
-            p50_ns=s["p50_ms"] * 1_000_000,
-            p90_ns=s["p90_ms"] * 1_000_000,
-            p95_ns=s["p95_ms"] * 1_000_000,
-            p99_ns=s["p99_ms"] * 1_000_000,
-            p999_ns=s["p999_ms"] * 1_000_000,
-            throughput=s["throughput"],
-            loss_rate=s.get("loss_rate_pct", 0) / 100,
-            out_of_order_count=s.get("out_of_order", 0),
-        )
-        raw = None
-        if "samples" in data and "latencies_ns" in data["samples"]:
-            raw = list(data["samples"]["latencies_ns"])
-        return stats, raw
+    # 1. Load both report groups (supports files, directories, globs)
+    baseline_group = load_reports("baseline", baseline_source)
+    experiment_group = load_reports("experiment", experiment_source)
 
-    baseline, baseline_raw = load_report(baseline_path)
-    experiment, experiment_raw = load_report(experiment_path)
+    # 2. Merge latencies and compute aggregate stats
+    baseline_stats = baseline_group.merged_stats
+    experiment_stats = experiment_group.merged_stats
+    baseline_latencies = baseline_group.merged_latencies
+    experiment_latencies = experiment_group.merged_latencies
 
-    if baseline_raw is None or experiment_raw is None:
+    # 3. Warn if any group lacks raw samples
+    if baseline_latencies is None or experiment_latencies is None:
         print(
-            "[compare] Warning: one or both reports lack raw latencies_ns; "
+            "[compare] Warning: one or both groups lack raw latencies_ns; "
             "scipy tests (KS/Mann-Whitney/Levene/bootstrap CI) will be "
             "skipped. Re-run the subscriber with --output json to embed "
             "samples.",
             file=sys.stderr,
         )
 
+    # 4. Determine noise threshold
+    #    Precedence: explicit > dynamic > auto (inside compare_runs)
+    if noise_threshold <= 0 and baseline_group.count >= 2 and baseline_latencies is not None:
+        noise_threshold = compute_dynamic_threshold(baseline_group)
+        using_dynamic = True
+    else:
+        using_dynamic = False
+
+    # 5. Run comparison
     comparison = compare_runs(
-        baseline,
-        experiment,
+        baseline_stats,
+        experiment_stats,
         noise_threshold,
-        baseline_latencies_ns=baseline_raw,
-        experiment_latencies_ns=experiment_raw,
+        baseline_latencies_ns=baseline_latencies,
+        experiment_latencies_ns=experiment_latencies,
     )
 
-    metadata = {"baseline": baseline_path, "experiment": experiment_path}
+    # 6. Build metadata
+    baseline_desc = (
+        f"{baseline_source} ({baseline_group.count} file{'s' if baseline_group.count > 1 else ''})"
+    )
+    experiment_desc = (
+        f"{experiment_source} ({experiment_group.count} file"
+        f"{'s' if experiment_group.count > 1 else ''})"
+    )
+    metadata = {
+        "baseline": baseline_desc,
+        "experiment": experiment_desc,
+        "baseline_runs": baseline_group.count,
+        "experiment_runs": experiment_group.count,
+    }
 
+    # 7. Output
     if output_mode == "json":
         path = output_path or "results/comparison.json"
         print(comparison_json(comparison, path, metadata=metadata))
     else:
-        # term (default)
-        print(comparison_terminal(comparison, metadata=metadata))
+        print(
+            aggregation_terminal(
+                baseline_group,
+                experiment_group,
+                comparison=comparison,
+                dynamic_threshold_ms=noise_threshold if using_dynamic else None,
+                metadata=metadata,
+            )
+        )
 
 
 if __name__ == "__main__":
