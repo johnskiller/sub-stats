@@ -71,12 +71,16 @@ class TestNegativeLatencyClamping:
         assert sub._received[0]["latency_ns"] == 0
 
     def test_past_timestamp_preserved(self, sub):
-        """ts_ns < now_ns → positive latency unchanged."""
+        """Second message with stable ts_ns latency preserves relative difference."""
         with patch("consumer_metrics.subscriber.time.monotonic_ns", return_value=2000):
             with patch("consumer_metrics.subscriber.time.time_ns", return_value=2000):
-                msg = _make_msg(_make_payload(ts_ns=1000))
+                msg = _make_msg(_make_payload(ts_ns=1000))  # first: offset=1000, lat=0
                 sub._on_message(None, None, msg)
-        assert sub._received[0]["latency_ns"] == 1000
+        msg2 = _make_msg(_make_payload(ts_ns=500))
+        with patch("consumer_metrics.subscriber.time.monotonic_ns", return_value=2000):
+            with patch("consumer_metrics.subscriber.time.time_ns", return_value=2000):
+                sub._on_message(None, None, msg2)  # lat = max(0,2000-(500+1000))=500
+        assert sub._received[1]["latency_ns"] == 500
 
     def test_exactly_zero_latency(self, sub):
         """ts_ns == now_ns → zero latency (edge case)."""
@@ -103,20 +107,25 @@ class TestNegativeLatencyClamping:
         assert all(r["latency_ns"] == 0 for r in sub._received)
 
     def test_mixed_negative_and_positive(self, sub):
-        """Mixture of past and future timestamps: past preserved, future clamped."""
+        """After rebase: future timestamps clamped, past preserved as relative delta."""
         with patch("consumer_metrics.subscriber.time.monotonic_ns") as mock_mono:
             with patch("consumer_metrics.subscriber.time.time_ns") as mock_real:
-                # Past first
+                # First message sets the rebase offset (lat=0)
                 mock_mono.return_value = 2000
                 mock_real.return_value = 2000
                 sub._on_message(None, None, _make_msg(_make_payload(ts_ns=500)))
-                # Then future
+                # Future (ts_ns > now_ns) → clamped
                 mock_mono.return_value = 2000
                 mock_real.return_value = 2000
                 sub._on_message(None, None, _make_msg(_make_payload(ts_ns=3500)))
+                # Past (smaller ts_ns than first, so larger true latency) → positive
+                mock_mono.return_value = 2000
+                mock_real.return_value = 2000
+                sub._on_message(None, None, _make_msg(_make_payload(ts_ns=100)))
 
-        assert sub._received[0]["latency_ns"] == 1500  # 2000-500
-        assert sub._received[1]["latency_ns"] == 0  # clamped
+        assert sub._received[0]["latency_ns"] == 0  # first message rebased to 0
+        assert sub._received[1]["latency_ns"] == 0  # 2000-(3500+1500) < 0
+        assert sub._received[2]["latency_ns"] == 400  # 2000-(100+1500) = 400
 
 
 # ---------------------------------------------------------------------------
@@ -240,3 +249,114 @@ class TestMessageCounting:
                     sub._on_message(None, None, _make_msg(_make_payload(ts_ns=1000, seq=i)))
         assert not sub._done
         assert len(sub._received) == sub._expected - 1
+
+
+# ---------------------------------------------------------------------------
+# Auto-Rebase: k6 Wall Clock  (P4)
+# ---------------------------------------------------------------------------
+
+
+class TestAutoRebaseK6WallClock:
+    """Subscriber must auto-rebase k6's wall-clock timestamps (Date.now()*1e6)
+    into reasonable latency values relative to subscriber monotonic clock."""
+
+    WALL_CLOCK_BASE = 1_781_576_000_000_000_000  # typical Unix-ns wall clock
+
+    def test_first_message_rebased_to_zero(self, sub):
+        """First message always yields 0 latency regardless of clock magnitude."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns", return_value=45_000_000_000):
+            with patch("consumer_metrics.subscriber.time.time_ns", return_value=self.WALL_CLOCK_BASE):
+                msg = _make_msg(_make_payload(ts_ns=self.WALL_CLOCK_BASE))
+                sub._on_message(None, None, msg)
+        assert sub._received[0]["latency_ns"] == 0
+
+    def test_second_message_preserves_delta(self, sub):
+        """Wall-clock delta between messages is preserved as relative latency."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns") as mock_mono:
+            with patch("consumer_metrics.subscriber.time.time_ns") as mock_real:
+                # First: offset = 45e9 - 1.78e18 = huge negative
+                mock_mono.return_value = 45_000_000_000
+                mock_real.return_value = self.WALL_CLOCK_BASE
+                sub._on_message(None, None, _make_msg(_make_payload(ts_ns=self.WALL_CLOCK_BASE)))
+
+                # Second: ts_ns advanced by 500_000 (0.5ms), now_ns also by 500_000
+                mock_mono.return_value = 45_000_500_000
+                mock_real.return_value = self.WALL_CLOCK_BASE + 500_000
+                sub._on_message(None, None, _make_msg(_make_payload(
+                    ts_ns=self.WALL_CLOCK_BASE + 500_000, seq=1,
+                )))
+
+        # Both clocks advanced by same amount → latency ≈ 0
+        assert sub._received[1]["latency_ns"] < 100  # sub-μs due to clock granularity
+
+    def test_k6_clock_cross_type(self, sub):
+        """Wall-clock ts_ns with different monotonic now_ns yields relative latency."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns") as mock_mono:
+            with patch("consumer_metrics.subscriber.time.time_ns") as mock_real:
+                # First: rebase
+                mock_mono.return_value = 50_000_000_000
+                mock_real.return_value = self.WALL_CLOCK_BASE
+                sub._on_message(None, None, _make_msg(_make_payload(ts_ns=self.WALL_CLOCK_BASE)))
+
+                # Second: ts_ns advanced by 1ms, now_ns advanced by 1.5ms → 0.5ms latency
+                mock_mono.return_value = 50_001_500_000
+                mock_real.return_value = self.WALL_CLOCK_BASE + 1_000_000
+                sub._on_message(None, None, _make_msg(_make_payload(
+                    ts_ns=self.WALL_CLOCK_BASE + 1_000_000, seq=1,
+                )))
+
+        # Latency = (now2 - now1) - (ts2 - ts1) = 1.5ms - 1.0ms = 0.5ms = 500_000ns
+        assert abs(sub._received[1]["latency_ns"] - 500_000) < 1000  # allow jitter
+
+
+# ---------------------------------------------------------------------------
+# Auto-Rebase: pub.go Monotonic  (P4)
+# ---------------------------------------------------------------------------
+
+
+class TestAutoRebasePubGoMonotonic:
+    """Subscriber must auto-rebase pub.go's monotonic timestamps
+    (CLOCK_UPTIME_RAW) with no special handling needed."""
+
+    def test_first_msg_is_zero(self, sub):
+        """First pub.go message → latency 0 (rebased)."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns", return_value=100_000):
+            with patch("consumer_metrics.subscriber.time.time_ns", return_value=500_000):
+                msg = _make_msg(_make_payload(ts_ns=99_500))  # 500µs true latency
+                sub._on_message(None, None, msg)
+        assert sub._received[0]["latency_ns"] == 0
+
+    def test_relative_latency_preserved(self, sub):
+        """Relative latency shift between messages is preserved."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns") as mock_mono:
+            with patch("consumer_metrics.subscriber.time.time_ns") as mock_real:
+                # First msg: true latency = 100_100 - 100_000 = 100µs
+                mock_mono.return_value = 100_100
+                mock_real.return_value = 200_000
+                sub._on_message(None, None, _make_msg(_make_payload(ts_ns=100_000)))
+                assert sub._received[0]["latency_ns"] == 0  # rebased
+
+                # Second msg: true latency = 200_200 - 200_000 = 200µs
+                # Rebased = 200µs - 100µs = 100µs
+                mock_mono.return_value = 200_200
+                mock_real.return_value = 300_000
+                sub._on_message(None, None, _make_msg(_make_payload(ts_ns=200_000, seq=1)))
+
+        # Second message latency = (200_200-100_100) - (200_000-100_000) = 100_100 - 100_000 = 100ns
+        # Wait, let me recalculate.
+        # offset = 100_100 - 100_000 = 100
+        # latency2 = max(0, 200_200 - (200_000 + 100)) = max(0, 200_200 - 200_100) = 100
+        assert sub._received[1]["latency_ns"] == 100
+
+    def test_first_msg_rebase_logged(self, sub):
+        """First message triggers a stderr log line about clock alignment."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns", return_value=1000):
+            with patch("consumer_metrics.subscriber.time.time_ns", return_value=1000):
+                with patch("consumer_metrics.subscriber.print") as mock_print:
+                    msg = _make_msg(_make_payload(ts_ns=500))
+                    sub._on_message(None, None, msg)
+
+        # Verify the rebase log was printed (contains the offset)
+        calls = [str(c) for c in mock_print.call_args_list]
+        assert any("Clock aligned" in c and "offset=500" in c for c in calls)
+        assert sub._rebase_offset == 500

@@ -33,6 +33,10 @@ class Subscriber:
 
         self._received: list[dict] = []
         self._done = False
+        # Auto-rebase offset: aligns publisher clock to subscriber monotonic clock.
+        # On first message, computes offset = now_ns - ts_ns, then applies to all.
+        # Supports both wall-clock (k6) and monotonic (pub.go) publishers.
+        self._rebase_offset: int | None = None
 
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
@@ -60,7 +64,19 @@ class Subscriber:
             return
 
         ts_ns, seq, k6_realtime_ns, payload_id = struct.unpack(HEADER_FMT, data[:HEADER_SIZE])
-        latency_ns = max(0, now_ns - ts_ns)  # clamp negative from clock skew
+
+        # Auto-rebase: align publisher clock to subscriber monotonic clock.
+        # This supports both wall-clock publishers (k6: Date.now()*1e6) and
+        # monotonic publishers (pub.go: CLOCK_UPTIME_RAW) with a single offset.
+        if self._rebase_offset is None:
+            self._rebase_offset = now_ns - ts_ns
+            print(
+                f"[sub] Clock aligned: now_ns={now_ns} ts_ns={ts_ns} "
+                f"offset={self._rebase_offset}",
+                file=sys.stderr,
+            )
+
+        latency_ns = max(0, now_ns - (ts_ns + self._rebase_offset))  # clamp negative
 
         self._received.append(
             {

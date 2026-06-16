@@ -41,6 +41,12 @@ uv run mqtt-plot --input results/latencies.csv -o results/
 uv run mqtt-tester [options]
 ```
 
+**自动时钟对齐 (Auto-Rebase)：**
+本工具内置了“零配置”时钟对齐技术，解决了分布式环境下发送端与接收端时钟零点不一致的问题。
+- **原理**：Subscriber 在接收到第一条消息时，会自动计算发送端时间戳与本地单调时钟（Monotonic）的偏移量。
+- **兼容性**：完美支持 **k6** (Wall Clock: `Date.now() * 1e6`) 和 **pub.go** (Monotonic Clock)。
+- **效果**：首条消息的延迟会被自动重基准（Rebase）为 0ms，后续所有消息记录的均是**相对于首包的延迟增量 (Δ)**。这确保了即便跨机器存在数秒的时钟偏移，统计分析（KS 检验、P95 波动）依然精准可靠。
+
 **运行模式：**
 
 | 模式 | 说明 |
