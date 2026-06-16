@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 
 import matplotlib
 
@@ -483,13 +484,33 @@ def main():
         print("  report.md")
         return
 
-    # Single-run mode — load CSV
-    df = load_csv(args.input)
-    print(f"Loaded {len(df)} records from {args.input}")
+    # Single-run mode — load CSV (or JSON with auto-detected CSV)
+    event_rel_s: float | None = None
+    if args.input.endswith(".json"):
+        # Load JSON report to extract metadata (event_rel_s)
+        with open(args.input) as f:
+            report = json.load(f)
+        event_rel_s = report.get("metadata", {}).get("event_rel_s")
+        # Derive CSV path: same directory as JSON, filename=latencies.csv
+        json_dir = os.path.dirname(args.input) or "."
+        csv_path = os.path.join(json_dir, "latencies.csv")
+        if not os.path.exists(csv_path):
+            print(f"Error: expected CSV at {csv_path} alongside JSON report", file=sys.stderr)
+            sys.exit(1)
+        df = load_csv(csv_path)
+        print(f"Loaded {len(df)} records from {csv_path} (derived from JSON report)")
+        if event_rel_s is not None:
+            print(f"  event_rel_s={event_rel_s:.3f}s (from JSON metadata)")
+    else:
+        df = load_csv(args.input)
+        print(f"Loaded {len(df)} records from {args.input}")
+
+    # Use --event if provided, otherwise fall back to auto-detected from JSON
+    event_time_s = args.event if args.event is not None else event_rel_s
 
     plots = []
 
-    p = plot_timeseries(df, args.output_dir, args.fmt, args.event)
+    p = plot_timeseries(df, args.output_dir, args.fmt, event_time_s)
     if p:
         plots.append(p)
 

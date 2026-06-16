@@ -169,7 +169,13 @@ def run_subscriber(
     config: Config,
     output_path: str | None = None,
     event_delay: float = 0.0,
-) -> None:
+) -> float | None:
+    """Run subscriber, measure latency, save reports.
+
+    Returns ``event_rel_s`` — the event time in seconds relative to the first
+    received message (or None if no event was set). This value is also embedded
+    in the JSON report metadata as ``event_rel_s`` for the plotter to auto-read.
+    """
     sub = Subscriber(config, event_delay=event_delay)
     records = sub.run()
 
@@ -191,6 +197,24 @@ def run_subscriber(
         timestamps_ns=timestamps,
     )
 
+    # Determine event_time for both metadata and window assignment.
+    # Precedence: signal/delay-triggered > config event_time.
+    t_event_ns: int | None = None
+    if sub._event_time_ns is not None:
+        t_event_ns = sub._event_time_ns
+    elif config.event_window.event_trigger_time is not None:
+        realtime_now = time.time_ns()
+        monotonic_now = time.monotonic_ns()
+        realtime_target = int(config.event_window.event_trigger_time * 1_000_000_000)
+        offset_ns = monotonic_now - realtime_now
+        t_event_ns = realtime_target + offset_ns
+
+    # Compute relative event time for plotter alignment
+    event_rel_s = None
+    if t_event_ns is not None and records:
+        min_ns = min(r["receive_monotonic_ns"] for r in records)
+        event_rel_s = round((t_event_ns - min_ns) / 1e9, 3)
+
     metadata = {
         "broker": f"{config.mqtt.host}:{config.mqtt.port}",
         "topic": config.mqtt.topic,
@@ -198,12 +222,14 @@ def run_subscriber(
         "payload_size": config.test.message_size,
         "sent": config.test.message_count,
     }
+    if event_rel_s is not None:
+        metadata["event_rel_s"] = event_rel_s
 
     # Raw latency samples after warmup discard — embedded into the JSON
     # report so the dual-run comparison can run scipy tests on them.
     raw_for_json = latencies_ns[config.test.warmup_count :] if latencies_ns else []
 
-    # Save summary report
+    # Save summary report (now includes event_rel_s in metadata)
     output(
         stats,
         mode=config.output.mode,
@@ -216,19 +242,7 @@ def run_subscriber(
     raw_path = "results/latencies.csv"
     os.makedirs("results", exist_ok=True)
 
-    # Assign window labels based on event_time (signal-triggered > config)
-    t_event_ns: int | None = None
-    if sub._event_time_ns is not None:
-        # Signal/delay-triggered event — already in monotonic
-        t_event_ns = sub._event_time_ns
-    elif config.event_window.event_trigger_time is not None:
-        # Config event_time (realtime seconds) → convert to monotonic
-        realtime_now = time.time_ns()
-        monotonic_now = time.monotonic_ns()
-        realtime_target = int(config.event_window.event_trigger_time * 1_000_000_000)
-        offset_ns = monotonic_now - realtime_now
-        t_event_ns = realtime_target + offset_ns
-
+    # Assign window labels based on t_event_ns (already computed above)
     if t_event_ns is not None:
         buf_ns = config.event_window.uncertainty_buffer_ms * 1_000_000
         t_before_start = t_event_ns - config.event_window.before_duration * 1e9
@@ -257,6 +271,12 @@ def run_subscriber(
                 f"{r['receive_realtime_ns']},{r['payload_id']},{r['window']}\n"
             )
     print(f"[sub] Raw data saved to {raw_path}", file=sys.stderr)
+
+    if event_rel_s is not None:
+        print(f"[sub] Event marker at t={event_rel_s:.3f}s relative to first message", file=sys.stderr)
+        print(f"       Plot with: uv run mqtt-plot --event {event_rel_s}", file=sys.stderr)
+
+    return event_rel_s
 
 
 def main():

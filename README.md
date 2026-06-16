@@ -27,7 +27,7 @@ go run scripts/pub.go --count 100 --interval 0.01
 # 终端 2：接收并测量
 uv run mqtt-tester --count 100
 
-# 出图
+# 出图 (基础模式)
 uv run mqtt-plot --input results/latencies.csv -o results/
 ```
 
@@ -42,72 +42,60 @@ uv run mqtt-tester [options]
 ```
 
 **1. 自动时钟对齐 (Auto-Rebase)：**
-无需同步时钟。Subscriber 在收到首包时自动对齐发送端时钟（支持 k6 Wall Clock 和 pub.go Monotonic Clock），所有延迟均为相对于首包的增量 (Δ)。
+内置“零配置”对齐技术。Subscriber 收到首包时自动计算时钟偏移，完美支持 **k6** (Wall Clock) 和 **pub.go** (Monotonic)。所有延迟记录均相对于首包增量 (Δ)。
 
 **2. 动态事件触发 (Event Triggering)：**
-不再需要计算复杂的绝对 Unix 时间戳。支持以下两种动态方式标记“干扰事件”发生的时间点：
-
-- **信号触发 (推荐)**：启动测试后，在任何时刻运行 `pkill -USR1 -f mqtt-tester`，工具会立即记录当前时刻作为 `event_time`。
-- **延迟触发**：使用 `--event-delay N`，在程序启动 N 秒后自动打下事件标记。
-
-**运行参数：**
-
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `--count` | `1000` | 期望接收的消息数 |
-| `--event-delay` | — | 启动 N 秒后自动触发事件标记 |
-| `--event-time` | — | (备选) 绝对 Unix 时间戳 |
-| `--output` | `term` | 输出模式: `term` / `csv` / `json` / `md` |
-
-**对比与聚合模式：**
-
-| 参数 | 说明 |
-|---|---|
-| `--compare SOURCE1 SOURCE2` | 比较两个 JSON 报告、**目录**或 **Glob 通配符** |
-| `--noise-threshold MS` | 噪声阈值（ms），0=自动。若提供多个基线文件，自动计算动态阈值 |
+- **信号触发 (推荐)**：启动测试后，运行 `pkill -USR1 -f mqtt-tester` 记录当前为事件点。
+- **延迟触发**：使用 `--event-delay N`，程序启动 N 秒后自动打标。
+- **自动化**：事件标记会自动保存至 JSON 报告中，供绘图工具读取。
 
 ---
 
-### `mqtt-plot` — 可视化工具
+### `mqtt-plot` — 可视化与自动化报表
 
 ```
-uv run mqtt-plot --input <latencies.csv> [options]
+uv run mqtt-plot --input <results/report.json> [options]
 ```
 
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `--event` | — | 事件发生的时间点（秒，参考 CSV 中的 `t_sec`），用于开启**背景分区着色** |
+**一键绘图 (New!)：**
+绘图工具现在支持直接读取 **JSON 报告**。
+- **自动对齐**：自动从 JSON 元数据中提取 `event_rel_s`。
+- **自动加载**：自动定位同目录下的 `latencies.csv` 原始数据。
+- **效果**：无需输入任何参数，即可获得带有彩色背景分区（Before/During/After）的精美图表。
+
+**输出文件：**
+- `timeseries.png`：延迟时序图（含背景分区）。
+- `cdf.png`：累积分布函数（按窗口分区绘制）。
+- `boxplot.png` / `delta_heatmap.png`：窗口间性能对比。
+- `report.md`：包含统计表格与图表解释的完整报告。
 
 ---
 
 ## 典型工作流
 
-### 1. Key 更新实测（信号触发流）
-这是最精准的生产验证方式：
+### 1. 生产环境 Key 更新验证（极致简化版）
+
+这是推荐的标准化操作流：
 
 ```bash
 # 终端 1: 启动长周期观测
-uv run mqtt-tester --count 10000 --output json -o results/experiment.json
+uv run mqtt-tester --count 10000 --output json -o results/experiment_01.json
 
-# 终端 2: 运行你的干扰脚本 (trigger_key_update.sh)
-# 脚本内容示例:
-#   echo "Starting key update..."
-#   pkill -USR1 -f mqtt-tester   <-- 关键：通知测量工具干扰开始了
-#   curl -X POST http://k8s-api/update-keys
-#   sleep 5
-#   echo "Done."
+# 终端 2: 运行干扰脚本
+pkill -USR1 -f mqtt-tester && ./trigger_key_update.sh
+
+# 测试完成后，直接一键出图 (无需寻找时间参数)
+uv run mqtt-plot --input results/experiment_01.json -o results/plots/
 ```
 
-### 2. 多实验聚合对比（统计学验证）
+### 2. 多实验聚合对比（统计学双重验证）
+
+用于严格判定两组实验是否有显著性能差异：
+
 ```bash
-# 执行聚合分析（自动处理样本合并、动态阈值计算及统计检验）
+# 对比两个目录下的多份实验报告
+# 自动合并原始采样点、计算动态噪声阈值、执行 KS/MW 检验
 uv run mqtt-tester --compare results/baselines/ results/experiments/
-```
-
-### 3. 生成带分区的可视化报告
-```bash
-# 假设信号在第 15.5 秒发出（查看终端日志或 CSV 中的 t_sec）
-uv run mqtt-plot --input results/latencies.csv --event 15.5 -o results/plots/
 ```
 
 ---
