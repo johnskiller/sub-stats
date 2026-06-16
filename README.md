@@ -1,106 +1,107 @@
 # consumer-metrics
 
-MQTT 端到端延迟测量与分析工具。
+MQTT 端到端延迟测量与分析工具，专为分布式管线（k6 → Pulsar → Zenoh → MQTT）设计，用于量化干扰事件（如 Key 更新）对性能的影响。
+
+## 核心特性
+
+- **自动时钟对齐 (Auto-Rebase)**：零配置支持 k6 (Wall Clock) 和 Go (Monotonic) 混合环境，自动计算首包偏移量，消除跨机时钟差。
+- **动态事件打标**：支持 SIGUSR1 信号和相对延迟 (`--event-delay`) 标记事件瞬间，完美适配人工或脚本触发的 Key 更新。
+- **统计学严谨验证**：内置 KS 检验、Mann-Whitney U 检验及 Bootstrap 置信区间分析，自动排除系统底噪。
+- **多实验聚合分析**：支持合并多份实验报告，建立“黄金基线”，自动计算动态噪声阈值。
+- **一键自动化报表**：绘图工具自动识别 JSON 报告中的元数据，实现零参数分区渲染。
+
+---
 
 ## 前置依赖
 
-| 工具 | 最低版本 | 用途 | 安装 |
-|---|---|---|---|
-| Python | ≥ 3.14 | 项目运行时 | `brew install python@3.14` |
-| uv | ≥ 0.5 | 包管理 | `brew install uv` |
-| Docker | ≥ 24 | 运行本地 Mosquitto Broker | `brew install docker` |
-| Mosquitto | ≥ 2.0 | MQTT Broker | `brew install mosquitto` |
-| Go | ≥ 1.23 | 编译 pub.go 发布者 | `brew install go` |
+| 工具 | 最低版本 | 用途 |
+|---|---|---|
+| Python | ≥ 3.14 | 核心运行时 (uv 环境) |
+| uv | ≥ 0.5 | 依赖管理与运行 |
+| Go | ≥ 1.23 | 编译高性能发布者 `pub.go` |
+| Mosquitto | ≥ 2.0 | 本地测试用 MQTT Broker |
+
+---
 
 ## 快速开始
 
 ```bash
-# 安装依赖
-uv sync
+# 1. 安装依赖
+uv sync --group analysis
 
-# 确保 Mosquitto 在运行
-brew services start mosquitto
+# 2. 终端 1: 启动高精度发布者
+go run scripts/pub.go --count 1000 --interval 0.01
 
-# 终端 1：发布 100 条测试消息
-go run scripts/pub.go --count 100 --interval 0.01
+# 3. 终端 2: 接收并生成报告
+uv run mqtt-tester --count 1000 --output json -o results/report.json
 
-# 终端 2：接收并测量
-uv run mqtt-tester --count 100
-
-# 出图 (基础模式)
-uv run mqtt-plot --input results/latencies.csv -o results/
+# 4. 一键出图 (包含统计分析)
+uv run mqtt-plot --input results/report.json -o results/plots/
 ```
 
 ---
 
-## CLI 参考
+## CLI 工具详解
 
-### `mqtt-tester` — MQTT 订阅者/测量工具
-
-```
+### 1. `mqtt-tester` (订阅与分析)
+```bash
 uv run mqtt-tester [options]
 ```
+| 参数 | 说明 |
+|---|---|
+| `--count` | 期望接收的消息数 (默认 1000) |
+| `--event-delay N` | 程序启动 N 秒后自动打下事件标记 |
+| `--output <mode>` | `term` (默认), `json`, `csv`, `md` |
+| `--compare S1 S2` | 比较两组报告（支持目录、文件、Glob 通配符） |
+| `--noise-threshold` | 硬阈值 (ms)。若有多份基线，则自动计算动态阈值 |
 
-**1. 自动时钟对齐 (Auto-Rebase)：**
-内置“零配置”对齐技术。Subscriber 收到首包时自动计算时钟偏移，完美支持 **k6** (Wall Clock) 和 **pub.go** (Monotonic)。所有延迟记录均相对于首包增量 (Δ)。
+**动态标记技巧**：启动测试后，在干扰脚本中执行 `pkill -USR1 -f mqtt-tester` 即可精准记录事件点。
 
-**2. 动态事件触发 (Event Triggering)：**
-- **信号触发 (推荐)**：启动测试后，运行 `pkill -USR1 -f mqtt-tester` 记录当前为事件点。
-- **延迟触发**：使用 `--event-delay N`，程序启动 N 秒后自动打标。
-- **自动化**：事件标记会自动保存至 JSON 报告中，供绘图工具读取。
-
----
-
-### `mqtt-plot` — 可视化与自动化报表
-
-```
-uv run mqtt-plot --input <results/report.json> [options]
-```
-
-**一键绘图 (New!)：**
-绘图工具现在支持直接读取 **JSON 报告**。
-- **自动对齐**：自动从 JSON 元数据中提取 `event_rel_s`。
-- **自动加载**：自动定位同目录下的 `latencies.csv` 原始数据。
-- **效果**：无需输入任何参数，即可获得带有彩色背景分区（Before/During/After）的精美图表。
-
-**输出文件：**
-- `timeseries.png`：延迟时序图（含背景分区）。
-- `cdf.png`：累积分布函数（按窗口分区绘制）。
-- `boxplot.png` / `delta_heatmap.png`：窗口间性能对比。
-- `report.md`：包含统计表格与图表解释的完整报告。
-
----
-
-## 典型工作流
-
-### 1. 生产环境 Key 更新验证（极致简化版）
-
-这是推荐的标准化操作流：
-
+### 2. `mqtt-plot` (可视化)
 ```bash
-# 终端 1: 启动长周期观测
-uv run mqtt-tester --count 10000 --output json -o results/experiment_01.json
+uv run mqtt-plot --input results/report.json [options]
+```
+- **智能模式**：直接传入 `.json` 报告，工具会自动查找关联的 `latencies.csv` 并自动设置 `--event` 分区线。
+- **输出**：生成时序图 (Timeseries)、累积分布 (CDF)、箱线图 (Boxplot) 及多维延迟热力图。
 
-# 终端 2: 运行干扰脚本
+### 3. `scripts/pub.go` (高性能发布者)
+```bash
+go run scripts/pub.go --count 5000 --size 128 --interval 0.001
+```
+支持 `CLOCK_UPTIME_RAW` 高精度时钟，Payload 严格遵守 28 字节协议头规范。
+
+---
+
+## 典型生产工作流
+
+### 第一步：收集 3 次黄金基线 (Baseline)
+```bash
+for i in {1..3}; do
+  uv run mqtt-tester --count 5000 --output json -o results/baselines/b$i.json
+  # (在此期间运行 k6 或 pub.go)
+done
+```
+
+### 第二步：执行干扰实验 (Experiment)
+```bash
+# 启动观测
+uv run mqtt-tester --count 5000 --output json -o results/experiment.json
+# 触发 Key 更新 (并在脚本开头发送 SIGUSR1 信号)
 pkill -USR1 -f mqtt-tester && ./trigger_key_update.sh
-
-# 测试完成后，直接一键出图 (无需寻找时间参数)
-uv run mqtt-plot --input results/experiment_01.json -o results/plots/
 ```
 
-### 2. 多实验聚合对比（统计学双重验证）
-
-用于严格判定两组实验是否有显著性能差异：
-
+### 第三步：全自动验证与出图
 ```bash
-# 对比两个目录下的多份实验报告
-# 自动合并原始采样点、计算动态噪声阈值、执行 KS/MW 检验
-uv run mqtt-tester --compare results/baselines/ results/experiments/
+# 1. 统计学对比判定 (自动聚合基线，排除噪声)
+uv run mqtt-tester --compare results/baselines/ results/experiment.json
+
+# 2. 生成带分区的精美报表
+uv run mqtt-plot --input results/experiment.json -o results/plots/
 ```
 
 ---
 
-## 文档
-- [PLAN.md](PLAN.md) — 技术设计
-- [PAYLOAD_SPEC.md](PAYLOAD_SPEC.md) — 消息格式
-- [AGENT.md](AGENT.md) — AI 代理指南
+## 相关文档
+- [PAYLOAD_SPEC.md](PAYLOAD_SPEC.md) — 28 字节头部协议规范
+- [AGENT.md](AGENT.md) — AI 助手与二次开发指南
+- [PLAN.md](PLAN.md) — 原始技术路线与方法论
