@@ -41,37 +41,23 @@ uv run mqtt-plot --input results/latencies.csv -o results/
 uv run mqtt-tester [options]
 ```
 
-**自动时钟对齐 (Auto-Rebase)：**
-本工具内置了“零配置”时钟对齐技术，解决了分布式环境下发送端与接收端时钟零点不一致的问题。
-- **原理**：Subscriber 在接收到第一条消息时，会自动计算发送端时间戳与本地单调时钟（Monotonic）的偏移量。
-- **兼容性**：完美支持 **k6** (Wall Clock: `Date.now() * 1e6`) 和 **pub.go** (Monotonic Clock)。
-- **效果**：首条消息的延迟会被自动重基准（Rebase）为 0ms，后续所有消息记录的均是**相对于首包的延迟增量 (Δ)**。这确保了即便跨机器存在数秒的时钟偏移，统计分析（KS 检验、P95 波动）依然精准可靠。
+**1. 自动时钟对齐 (Auto-Rebase)：**
+无需同步时钟。Subscriber 在收到首包时自动对齐发送端时钟（支持 k6 Wall Clock 和 pub.go Monotonic Clock），所有延迟均为相对于首包的增量 (Δ)。
 
-**运行模式：**
+**2. 动态事件触发 (Event Triggering)：**
+不再需要计算复杂的绝对 Unix 时间戳。支持以下两种动态方式标记“干扰事件”发生的时间点：
 
-| 模式 | 说明 |
-|---|---|
-| **subscriber**（默认） | 连接 MQTT Broker，接收消息，测量端到端延迟 |
-| **compare** | 比较两组独立运行的 JSON 报告（支持目录聚合与统计检验） |
+- **信号触发 (推荐)**：启动测试后，在任何时刻运行 `pkill -USR1 -f mqtt-tester`，工具会立即记录当前时刻作为 `event_time`。
+- **延迟触发**：使用 `--event-delay N`，在程序启动 N 秒后自动打下事件标记。
 
-**MQTT 连接参数：**
-
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `--broker` | `localhost` | MQTT broker 主机名 |
-| `--port` | `1883` | MQTT broker 端口 |
-| `--topic` | `test/latency` | 测试主题 |
-| `--qos` | `1` | QoS 等级 (0/1/2) |
-
-**测试参数：**
+**运行参数：**
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--count` | `1000` | 期望接收的消息数 |
-| `--size` | `128` | Payload 大小（字节，最小 28） |
-| `--warmup` | `10` | 预热丢弃数 |
-| `--timeout` | `120` | 测试超时（秒） |
-| `--event-time` | — | 事件触发时间戳（Unix Realtime），开启 Before/During/After 窗口分析 |
+| `--event-delay` | — | 启动 N 秒后自动触发事件标记 |
+| `--event-time` | — | (备选) 绝对 Unix 时间戳 |
+| `--output` | `term` | 输出模式: `term` / `csv` / `json` / `md` |
 
 **对比与聚合模式：**
 
@@ -79,16 +65,6 @@ uv run mqtt-tester [options]
 |---|---|
 | `--compare SOURCE1 SOURCE2` | 比较两个 JSON 报告、**目录**或 **Glob 通配符** |
 | `--noise-threshold MS` | 噪声阈值（ms），0=自动。若提供多个基线文件，自动计算动态阈值 |
-
-**示例：**
-
-```bash
-# 聚合对比：对比两个目录下的所有报告（自动合并原始数据，计算动态阈值）
-uv run mqtt-tester --compare results/baselines/ results/experiments/
-
-# 使用通配符
-uv run mqtt-tester --compare "results/b*.json" "results/e*.json"
-```
 
 ---
 
@@ -100,74 +76,43 @@ uv run mqtt-plot --input <latencies.csv> [options]
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--input`, `-i` | — | 原始数据 CSV 文件路径（必需） |
-| `--output-dir`, `-o` | `results` | 输出目录 |
-| `--event` | — | 事件时间点（秒，即 `t_sec`），用于开启**背景分区着色** |
-| `--compare B E` | — | 对比模式：Baseline.json Experiment.json |
-
-**输出文件：**
-
-| 文件 | 说明 |
-|---|---|
-| `timeseries.png` | 延迟时序散点图（若提供 `--event` 则包含分区背景） |
-| `distribution.png` | 直方图 + KDE（自动识别窗口分区） |
-| `cdf.png` | 累积分布函数（自动按窗口绘制多条曲线） |
-| `percentile_bar.png` | 窗口百分位柱状图 |
-| `boxplot.png` | 窗口箱线图 |
-| `delta_heatmap.png` | 窗口间延迟变化热力图 |
-| `report.md` | 完整报告（含统计表格 + 图表说明） |
-
-**示例：**
-
-```bash
-# 启用窗口着色：假设事件发生在第 2 秒（参考 CSV 中的 t_sec 列）
-uv run mqtt-plot --input results/latencies.csv --event 2.0 -o results/plots/
-
-# 对比模式：生成基线对比图和 Q-Q 图
-uv run mqtt-plot --compare results/baseline.json results/experiment.json
-```
+| `--event` | — | 事件发生的时间点（秒，参考 CSV 中的 `t_sec`），用于开启**背景分区着色** |
 
 ---
 
 ## 典型工作流
 
-### 1. 基础测量与出图
+### 1. Key 更新实测（信号触发流）
+这是最精准的生产验证方式：
+
 ```bash
-go run scripts/pub.go --count 1000 --interval 0.01
-uv run mqtt-tester --count 1000
-uv run mqtt-plot --input results/latencies.csv
+# 终端 1: 启动长周期观测
+uv run mqtt-tester --count 10000 --output json -o results/experiment.json
+
+# 终端 2: 运行你的干扰脚本 (trigger_key_update.sh)
+# 脚本内容示例:
+#   echo "Starting key update..."
+#   pkill -USR1 -f mqtt-tester   <-- 关键：通知测量工具干扰开始了
+#   curl -X POST http://k8s-api/update-keys
+#   sleep 5
+#   echo "Done."
 ```
 
-### 2. 多实验聚合对比（推荐用于生产验证）
+### 2. 多实验聚合对比（统计学验证）
 ```bash
-# 1. 采集 3 次基线数据（保存为 JSON 报告以便聚合）
-for i in {1..3}; do
-  uv run mqtt-tester --count 2000 --output json -o results/baselines/b$i.json
-  # (运行 publisher...)
-done
-
-# 2. 采集 3 次实验数据
-for i in {1..3}; do
-  uv run mqtt-tester --count 2000 --output json -o results/experiments/e$i.json
-  # (运行 publisher...)
-done
-
-# 3. 执行聚合分析（自动处理样本合并、动态阈值计算及统计检验）
+# 执行聚合分析（自动处理样本合并、动态阈值计算及统计检验）
 uv run mqtt-tester --compare results/baselines/ results/experiments/
 ```
 
-### 3. 带窗口分析的深入观测
+### 3. 生成带分区的可视化报告
 ```bash
-# 设定 10 秒后触发干扰，采集数据
-uv run mqtt-tester --count 10000 --event-time $(date -v+10S +%s)
-# 绘图：指定在第 10 秒进行背景分区背景着色
-uv run mqtt-plot --input results/latencies.csv --event 10.0
+# 假设信号在第 15.5 秒发出（查看终端日志或 CSV 中的 t_sec）
+uv run mqtt-plot --input results/latencies.csv --event 15.5 -o results/plots/
 ```
 
 ---
 
 ## 文档
-
-- [PLAN.md](PLAN.md) — 完整项目计划与技术设计
-- [PAYLOAD_SPEC.md](PAYLOAD_SPEC.md) — 消息格式合约（28 字节头部）
-- [AGENT.md](AGENT.md) — AI 代理工作指南
+- [PLAN.md](PLAN.md) — 技术设计
+- [PAYLOAD_SPEC.md](PAYLOAD_SPEC.md) — 消息格式
+- [AGENT.md](AGENT.md) — AI 代理指南

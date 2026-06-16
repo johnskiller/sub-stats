@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import struct
 import sys
+import threading
 import time
 
 import paho.mqtt.client as mqtt
@@ -22,7 +24,7 @@ HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
 
 class Subscriber:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, event_delay: float = 0.0):
         mqtt_cfg = config.mqtt
         self._host = mqtt_cfg.host
         self._port = mqtt_cfg.port
@@ -37,6 +39,11 @@ class Subscriber:
         # On first message, computes offset = now_ns - ts_ns, then applies to all.
         # Supports both wall-clock (k6) and monotonic (pub.go) publishers.
         self._rebase_offset: int | None = None
+
+        # Dynamic event-time: set via SIGUSR1 or --event-delay
+        self._event_time_ns: int | None = None
+        self._event_time_realtime_ns: int | None = None
+        self._event_delay = event_delay
 
         self._client = mqtt.Client(
             callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
@@ -97,7 +104,30 @@ class Subscriber:
             self._done = True
             self._client.disconnect()
 
-    def run(self) -> list[dict]:
+    # ---- Signal / Event-time support ------------------------------------
+
+    def _setup_signal_handler(self):
+        """Register SIGUSR1 handler for dynamic event-time capture."""
+        signal.signal(signal.SIGUSR1, self._signal_handler)
+
+    def _signal_handler(self, signum, frame):
+        """Handle SIGUSR1 by recording current time as event marker."""
+        self._set_event(source="SIGUSR1")
+
+    def _set_event(self, source: str = "SIGUSR1"):
+        """Record the current time as the event marker (thread-safe)."""
+        self._event_time_ns = time.monotonic_ns()
+        self._event_time_realtime_ns = time.time_ns()
+        print(
+            f"[sub] Event marker set via {source}: "
+            f"monotonic={self._event_time_ns} "
+            f"realtime={self._event_time_realtime_ns}",
+            file=sys.stderr,
+        )
+
+    # ---- Run loop --------------------------------------------------------
+
+    def run(self, event_delay: float = 0.0) -> list[dict]:
         print(
             f"[sub] Subscribing to {self._topic} (QoS {self._qos}), "
             f"expecting {self._expected} messages ...",
@@ -122,6 +152,11 @@ class Subscriber:
 
         self._client.loop_start()
 
+        # Set up signal handler and optional auto-trigger
+        self._setup_signal_handler()
+        if self._event_delay > 0:
+            threading.Timer(self._event_delay, self._set_event, kwargs={"source": "--event-delay"}).start()
+
         deadline = time.monotonic() + self._timeout
         while not self._done and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -130,8 +165,12 @@ class Subscriber:
         return self._received
 
 
-def run_subscriber(config: Config, output_path: str | None = None) -> None:
-    sub = Subscriber(config)
+def run_subscriber(
+    config: Config,
+    output_path: str | None = None,
+    event_delay: float = 0.0,
+) -> None:
+    sub = Subscriber(config, event_delay=event_delay)
     records = sub.run()
 
     if not records:
@@ -177,17 +216,20 @@ def run_subscriber(config: Config, output_path: str | None = None) -> None:
     raw_path = "results/latencies.csv"
     os.makedirs("results", exist_ok=True)
 
-    # Assign window labels if event_time is configured
-    if config.event_window.enabled and (config.event_window.event_trigger_time is not None):
-        # event_trigger_time is Unix realtime (seconds); convert to monotonic
-        # by computing offset between clock sources
+    # Assign window labels based on event_time (signal-triggered > config)
+    t_event_ns: int | None = None
+    if sub._event_time_ns is not None:
+        # Signal/delay-triggered event — already in monotonic
+        t_event_ns = sub._event_time_ns
+    elif config.event_window.event_trigger_time is not None:
+        # Config event_time (realtime seconds) → convert to monotonic
         realtime_now = time.time_ns()
         monotonic_now = time.monotonic_ns()
-        # Convert event_time (realtime sec) to monotonic ns
         realtime_target = int(config.event_window.event_trigger_time * 1_000_000_000)
         offset_ns = monotonic_now - realtime_now
         t_event_ns = realtime_target + offset_ns
 
+    if t_event_ns is not None:
         buf_ns = config.event_window.uncertainty_buffer_ms * 1_000_000
         t_before_start = t_event_ns - config.event_window.before_duration * 1e9
         t_during_end = t_event_ns + config.event_window.during_duration * 1e9
@@ -230,7 +272,9 @@ def main():
     parser.add_argument("--timeout", type=float)
     parser.add_argument("--output", "-o", choices=["term", "csv", "json", "md"])
     parser.add_argument("--output-path")
-    parser.add_argument("--event-time", type=float, help="Event trigger time (seconds)")
+    parser.add_argument("--event-time", type=float, help="Event trigger time (realtime seconds)")
+    parser.add_argument("--event-delay", type=float, default=0,
+                        help="Auto-trigger event marker N seconds after start")
     parser.add_argument("--config")
     args = parser.parse_args()
 
@@ -238,7 +282,7 @@ def main():
 
     cli = {k: v for k, v in vars(args).items() if v is not None}
     cfg = load_config(cli.get("config"), cli)
-    run_subscriber(cfg, output_path=args.output_path)
+    run_subscriber(cfg, output_path=args.output_path, event_delay=args.event_delay)
 
 
 if __name__ == "__main__":

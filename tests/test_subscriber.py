@@ -9,8 +9,10 @@ Covers:
 
 from __future__ import annotations
 
+import signal
 import struct
-from unittest.mock import MagicMock, patch
+import threading
+from unittest.mock import MagicMock, patch, call
 
 import pytest
 
@@ -249,6 +251,138 @@ class TestMessageCounting:
                     sub._on_message(None, None, _make_msg(_make_payload(ts_ns=1000, seq=i)))
         assert not sub._done
         assert len(sub._received) == sub._expected - 1
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Event Time: Signal (SIGUSR1) + Event Delay  (feature/event_time)
+# ---------------------------------------------------------------------------
+
+
+class TestSignalEvent:
+    """Subscriber must support dynamic event-time capture via SIGUSR1."""
+
+    # -- _set_event ------------------------------------------------------------
+
+    def test_set_event_records_monotonic_and_realtime(self, sub):
+        """_set_event captures both monotonic and realtime timestamps."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns", return_value=123_000_000):
+            with patch("consumer_metrics.subscriber.time.time_ns", return_value=456_000_000):
+                sub._set_event(source="test")
+        assert sub._event_time_ns == 123_000_000
+        assert sub._event_time_realtime_ns == 456_000_000
+
+    def test_set_event_prints_log(self, sub):
+        """_set_event prints an event marker log to stderr."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns", return_value=100):
+            with patch("consumer_metrics.subscriber.time.time_ns", return_value=200):
+                with patch("consumer_metrics.subscriber.print") as mock_print:
+                    sub._set_event(source="SIGUSR1")
+
+        assert any(
+            "Event marker set via SIGUSR1" in str(c) and "monotonic=100" in str(c)
+            for c in mock_print.call_args_list
+        )
+
+    def test_set_event_called_twice_updates(self, sub):
+        """Calling _set_event twice updates the stored timestamps."""
+        with patch("consumer_metrics.subscriber.time.monotonic_ns", side_effect=[100, 200]):
+            with patch("consumer_metrics.subscriber.time.time_ns", side_effect=[300, 400]):
+                sub._set_event()
+                sub._set_event()
+        assert sub._event_time_ns == 200
+        assert sub._event_time_realtime_ns == 400
+
+    # -- _signal_handler -------------------------------------------------------
+
+    def test_signal_handler_delegates_to_set_event(self, sub):
+        """_signal_handler calls _set_event with source='SIGUSR1'."""
+        with patch.object(sub, "_set_event") as mock_set:
+            sub._signal_handler(signal.SIGUSR1, None)
+        mock_set.assert_called_once_with(source="SIGUSR1")
+
+    # -- _setup_signal_handler -------------------------------------------------
+
+    def test_setup_signal_handler_registers_sigusr1(self, sub):
+        """_setup_signal_handler calls signal.signal(SIGUSR1, handler)."""
+        with patch("consumer_metrics.subscriber.signal.signal") as mock_signal:
+            sub._setup_signal_handler()
+        mock_signal.assert_called_once_with(signal.SIGUSR1, sub._signal_handler)
+
+    # -- event_delay timer -----------------------------------------------------
+
+    def test_event_delay_starts_timer(self, sub):
+        """run() with event_delay > 0 starts a threading.Timer."""
+        with patch("consumer_metrics.subscriber.threading.Timer") as mock_timer:
+            with patch("consumer_metrics.subscriber.signal.signal"):
+                with patch("consumer_metrics.subscriber.Subscriber._setup_signal_handler"):
+                    with patch.object(sub, "_client"):
+                        with patch("consumer_metrics.subscriber.time.sleep"):
+                            sub._event_delay = 5.0
+                            sub.run()
+
+        mock_timer.assert_called_once()
+        timer_args = mock_timer.call_args[0]
+        assert timer_args[0] == 5.0  # delay seconds
+        assert timer_args[1] == sub._set_event  # callback
+
+    def test_event_delay_zero_skips_timer(self, sub):
+        """run() with event_delay=0 does NOT start a timer."""
+        with patch("consumer_metrics.subscriber.threading.Timer") as mock_timer:
+            with patch("consumer_metrics.subscriber.signal.signal"):
+                with patch("consumer_metrics.subscriber.Subscriber._setup_signal_handler"):
+                    with patch.object(sub, "_client"):
+                        with patch("consumer_metrics.subscriber.time.sleep"):
+                            sub._event_delay = 0.0
+                            sub.run()
+        mock_timer.assert_not_called()
+
+    # -- Window assignment with signal event time ------------------------------
+
+    def test_window_assignment_uses_signal_event(self, sub):
+        """Window labels assigned from signal-triggered _event_time_ns."""
+        from consumer_metrics.subscriber import run_subscriber
+        from consumer_metrics.config import Config, MqttConfig, TestConfig, EventWindowConfig, OutputConfig
+
+        cfg = Config(
+            mqtt=MqttConfig(),
+            test=TestConfig(message_count=5),
+            output=OutputConfig(mode="json"),
+            event_window=EventWindowConfig(
+                before_duration=10, during_duration=10, after_duration=10,
+            ),
+        )
+
+        event_ns = 25_000_000_000  # event at 25s
+        #  before: [15s, 24.9s)  during: (25.1s, 34.9s)  after: (35.1s, 45s)
+        recs = [
+            {"seq": 0, "latency_ns": 0, "receive_monotonic_ns": 5_000_000_000,
+             "receive_realtime_ns": 5_000_000_000, "payload_id": 0},
+            {"seq": 1, "latency_ns": 0, "receive_monotonic_ns": 18_000_000_000,
+             "receive_realtime_ns": 18_000_000_000, "payload_id": 0},
+            {"seq": 2, "latency_ns": 0, "receive_monotonic_ns": 28_000_000_000,
+             "receive_realtime_ns": 28_000_000_000, "payload_id": 0},
+            {"seq": 3, "latency_ns": 0, "receive_monotonic_ns": 38_000_000_000,
+             "receive_realtime_ns": 38_000_000_000, "payload_id": 0},
+            {"seq": 4, "latency_ns": 0, "receive_monotonic_ns": 50_000_000_000,
+             "receive_realtime_ns": 50_000_000_000, "payload_id": 0},
+        ]
+
+        with patch("consumer_metrics.subscriber.Subscriber") as MockSub:
+            instance = MockSub.return_value
+            instance.run.return_value = recs
+            instance._event_time_ns = event_ns
+            instance._event_time_realtime_ns = event_ns
+
+            with patch("consumer_metrics.subscriber.os.makedirs"):
+                with patch("builtins.open"):
+                    run_subscriber(cfg, output_path="/tmp/test.json")
+
+        windows = {r["seq"]: r["window"] for r in instance.run.return_value}
+        assert windows[0] == "transition"     # t=5s  → before before window
+        assert windows[1] == "before"          # t=18s → before zone
+        assert windows[2] == "during"          # t=28s → during zone
+        assert windows[3] == "after"           # t=38s → after zone
+        assert windows[4] == "transition"      # t=50s → past after window
 
 
 # ---------------------------------------------------------------------------

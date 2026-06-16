@@ -36,6 +36,13 @@ def main():
         help="Event trigger time (Unix realtime seconds). Enables event-window "
         "analysis (before/during/after).",
     )
+    parser.add_argument(
+        "--event-delay",
+        type=float,
+        default=0,
+        help="Auto-trigger event marker N seconds after start. "
+        "Alternative to SIGUSR1 for dynamic event time.",
+    )
     # Config
     parser.add_argument("--config", help="YAML config file path")
     # Compare mode
@@ -77,7 +84,7 @@ def _run_subscriber(args: argparse.Namespace, cli: dict) -> None:
 
     from consumer_metrics.subscriber import run_subscriber
 
-    run_subscriber(cfg, output_path=args.output_path)
+    run_subscriber(cfg, output_path=args.output_path, event_delay=args.event_delay)
 
 
 def _run_comparison(
